@@ -28,6 +28,7 @@ defmodule AshDiscreteBusinessEvents.Lineage do
   | sync job | `bizev.sync.<source>.<stream>` |
   | webhook job | `bizev.webhook.<source>` |
   | replay job | `bizev.replay.<projection>` |
+  | re-mapping backfill job | `bizev.remap.<mapping>` |
   | raw dataset | `bizev.raw.<source>.<stream>` |
   | ledger dataset | `bizev.ledger.<region>` (per-region — a cross-region total is never one dataset) |
   | mapping-rule version | `bizev.rules.<mapping>.v<hash8>` (a mapping version is an INPUT dataset) |
@@ -65,7 +66,7 @@ defmodule AshDiscreteBusinessEvents.Lineage do
 
   @count_facet "bizevStats"
 
-  @type job_kind :: :sync | :webhook | :replay
+  @type job_kind :: :sync | :webhook | :replay | :remap
   @type dataset :: String.t() | {String.t(), String.t()} | %{optional(:name) => String.t()}
 
   @emit_opts [:parent_run_id, :root, :correlation_id, :correlation_depth, :event_time, :producer]
@@ -97,6 +98,12 @@ defmodule AshDiscreteBusinessEvents.Lineage do
   """
   @spec replay_job_name(atom() | String.t()) :: String.t()
   def replay_job_name(projection), do: "bizev.replay.#{to_string(projection)}"
+
+  @doc ~S"""
+  The re-mapping backfill job for one mapping: `bizev.remap.<mapping>`.
+  """
+  @spec remap_job_name(atom() | String.t()) :: String.t()
+  def remap_job_name(mapping), do: "bizev.remap.#{to_string(mapping)}"
 
   @doc ~S"""
   The raw dataset a stream lands into: `bizev.raw.<source>.<stream>`
@@ -142,6 +149,10 @@ defmodule AshDiscreteBusinessEvents.Lineage do
       `region:` to read the region's ledger dataset and `mapping_versions:`
       (list of `{name, hash}` or `Lineage.rules_dataset/2` names) to pin the
       rule versions it runs under. Add `output:` for the derived dataset.
+    * `job(:remap, mapping: :m, source: :s, stream: :t, region: :r,
+      mapping_versions: [{name, hash}])` — a re-mapping backfill
+      (`Mappings.Backfill`): inputs the stream's raw dataset and the mapping
+      versions, outputs the region's ledger dataset.
 
   The vocabulary is closed: only the options above are read, and extra keys
   are ignored on purpose — a job descriptor carries structural names, never
@@ -195,6 +206,20 @@ defmodule AshDiscreteBusinessEvents.Lineage do
       end
 
     descriptor(replay_job_name(projection), inputs, outputs)
+  end
+
+  def job(:remap, opts) do
+    mapping = Keyword.fetch!(opts, :mapping)
+    source = Keyword.fetch!(opts, :source)
+    stream = Keyword.fetch!(opts, :stream)
+    region = Keyword.fetch!(opts, :region)
+    versions = opts |> Keyword.get(:mapping_versions, []) |> Enum.map(&rules_dataset_entry/1)
+
+    descriptor(
+      remap_job_name(mapping),
+      [raw_dataset(source, stream) | versions],
+      [ledger_dataset(region)]
+    )
   end
 
   defp descriptor(name, inputs, outputs) do
