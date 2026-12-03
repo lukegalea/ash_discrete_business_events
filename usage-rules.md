@@ -205,6 +205,13 @@ platform through.
 - The candidate is never an input: compared candidates draw the same
   numbers for the same subject, stream and replication.
 - The stream id is mandatory — nothing defaults `random_stream_id`.
+- An outcome that depends on the plan goes through
+  `Simulation.Outcome.simulate/3`: a module with `streams/0` and
+  `outcome/2` (features plus one draw per stream). The features reach
+  the model, never the seed, so two plans differing in one assignment
+  read the same numbers. The model must be pure; `simulate/3` refuses a
+  `candidate_id` option, features that are not a map and a model with no
+  or duplicate streams.
 
 ## Retention & erasure (BIZEV-12)
 
