@@ -36,6 +36,10 @@ defmodule AshDiscreteBusinessEvents.LineageTest do
 
       assert Lineage.webhook_job_name(:stripe) == "bizev.webhook.stripe"
       assert Lineage.replay_job_name(:pipeline_history) == "bizev.replay.pipeline_history"
+
+      assert Lineage.remap_job_name(:opportunity_stage_changed) ==
+               "bizev.remap.opportunity_stage_changed"
+
       assert Lineage.raw_dataset(:salesforce, :opportunity) == "bizev.raw.salesforce.opportunity"
       assert Lineage.ledger_dataset(:us) == "bizev.ledger.us"
 

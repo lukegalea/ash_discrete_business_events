@@ -580,6 +580,47 @@ exactly one new period and exactly one superseding event per restated
 truth point. Re-sync can never duplicate (delivery + source idempotency)
 and never silently revises (corrections are visible events).
 
+## Re-mapping backfill
+
+A new `MappingVersion` governs rows landed after it is active; history
+already landed was mapped by the old one. `Mappings.Backfill` applies a
+version over the SourceRecords already landed in a `fetched_at` range, as a
+derivation run:
+
+```elixir
+{:ok, report} =
+  AshDiscreteBusinessEvents.Mappings.Backfill.run(
+    host: MyApp.BusinessEvents,
+    source_record: MyApp.Platform.SourceRecord,
+    ledger: MyApp.Platform.Ledger,
+    mapping_version: version,
+    range: %{from: ~U[2026-01-01 00:00:00Z], to: ~U[2026-07-01 00:00:00Z]},
+    event_attrs: %{subject_type: "crm.opportunity", actor_type: "crm.system"}
+  )
+```
+
+- **Dry-run is the default** (`dry_run?: false` applies). It writes nothing,
+  emits nothing and returns the diff: `counts`, the `changes` (each with
+  its `before` and `after` data) and any rows that did not map. It accepts
+  a draft version, so it is also the what-if on a mapping before activation.
+- Each landed observation is mapped and folded through the truth-point
+  register, exactly as the corrections rule does: a new truth point is a
+  new event, an identical fact folds away, a changed fact is a **superseding
+  event**; the original is never rewritten.
+- The run id is content-derived (`Lineage.run_id/1`: purpose, range, mapping
+  version), so the same backfill is the same run and a second run writes
+  nothing. A real run emits `bizev.remap.<mapping>` with the mapping version
+  as an input dataset and the region's ledger as the output; every event it
+  records carries `"remap_run_id"` in its provenance.
+- A real run plans completely before it writes: a row that fails to map
+  stops it with nothing written.
+- The caller's actor must be able to read the SourceRecord (the executor
+  reads its temporal history) and, for a real run, record on the ledger;
+  the ledger's policies then govern each write.
+
+The replay-equivalence gate holds over a backfilled ledger: the projection
+rebuilt from scratch yields byte-identical periods to the live drain.
+
 ## Retention & GDPR (BIZEV-12, §9 risk 5)
 
 Raw SaaS payloads are the erasable class; ledger canonical payloads are
