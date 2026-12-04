@@ -51,7 +51,7 @@ defmodule AshDiscreteBusinessEvents.MixProject do
       # their Postgres data layer. ash ~> 3.34 is the family floor (bumped
       # for EEF-CVE-2026-101028); ash_postgres >= 2.14.3 carries the
       # temporal support in tree (ADR 0049 mandate).
-      {:ash, "~> 3.34"},
+      {:ash, "~> 3.39"},
       {:ash_postgres, "~> 2.14"},
       {:spark, "~> 2.7"},
 
