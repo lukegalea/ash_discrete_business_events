@@ -84,6 +84,15 @@ defmodule AshDiscreteBusinessEvents.Adapters.SalesforceBulk20 do
   what a deletion MEANS (retract a statement, retire a golden record) is
   the mapping's business.
 
+  Salesforce merges duplicate records: the losing record is deleted and
+  its `MasterRecordId` names the survivor. When a deleted row carries a
+  non-empty `MasterRecordId` (a stream that wants it adds the field to
+  its `select`), its version also carries the standard merge marker
+  `source_metadata["merged_into"] = <MasterRecordId>` (see
+  `merged_into/2`), so downstream code tells a merge from a plain deletion
+  without knowing the field. A deleted row without it, or with it empty,
+  is a plain deletion.
+
   Because the flag is the only signal, a `query_all` stream whose
   `select` omits `IsDeleted` is refused at the first sync, never landed:
   a deleted row that looks live is worse than no deleted rows.
@@ -134,6 +143,7 @@ defmodule AshDiscreteBusinessEvents.Adapters.SalesforceBulk20 do
   @cursor_field "SystemModstamp"
   @id_field "Id"
   @deleted_field "IsDeleted"
+  @merged_field "MasterRecordId"
   @calls_per_batch 3
   @max_polls 120
   @poll_backoff {1_000, 30_000}
@@ -172,6 +182,23 @@ defmodule AshDiscreteBusinessEvents.Adapters.SalesforceBulk20 do
     do: String.downcase(String.trim(value)) == "true"
 
   defp deleted_flag?(_value), do: false
+
+  @doc """
+  The survivor's id when `record` is a deleted row merged into another:
+  its `MasterRecordId`, provided the row is deleted (`deleted?/2`) and
+  the field is present and non-empty; `nil` otherwise. The sync runner
+  stamps such a version `source_metadata["merged_into"]`.
+  """
+  @impl true
+  def merged_into(stream, record) do
+    with true <- deleted?(stream, record),
+         survivor when is_binary(survivor) <- Map.get(record, @merged_field),
+         survivor when survivor != "" <- String.trim(survivor) do
+      survivor
+    else
+      _ -> nil
+    end
+  end
 
   @doc """
   One query job for `stream` after `cursor`: create, poll until complete,

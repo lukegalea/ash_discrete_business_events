@@ -40,6 +40,25 @@ defmodule AshDiscreteBusinessEvents.SalesforceBulk20CorpusCSVTest do
     end
   end
 
+  defmodule Host.MergedCorpus do
+    @moduledoc false
+    use AshDiscreteBusinessEvents, domains: [AshDiscreteBusinessEvents.Fixtures.Domain]
+
+    business_events do
+      source :salesforce do
+        adapter(AshDiscreteBusinessEvents.Adapters.SalesforceBulk20)
+        auth(:nango, provider: "salesforce")
+        cursor(:system_modstamp)
+        region(:us)
+
+        stream :merged_corpus do
+          select "SELECT Id, Name, IsDeleted, MasterRecordId, SystemModstamp FROM Account"
+          query_all(true)
+        end
+      end
+    end
+  end
+
   setup do
     Ecto.Adapters.SQL.Sandbox.checkout(AshDiscreteBusinessEvents.Test.Repo)
 
@@ -117,6 +136,55 @@ defmodule AshDiscreteBusinessEvents.SalesforceBulk20CorpusCSVTest do
       assert version.raw_payload["Name"] == name
       assert version.raw_payload["Description"] == description
     end
+  end
+
+  test "a corpus run expresses a merged row: deleted, with MasterRecordId", %{dir: dir} do
+    prefix = "001" <> String.pad_leading("#{System.unique_integer([:positive])}", 9, "0")
+    {survivor, merged, deleted} = {"#{prefix}001", "#{prefix}002", "#{prefix}003"}
+
+    File.write!(
+      Path.join(dir, "run-merged.csv"),
+      "Id,Name,IsDeleted,MasterRecordId,SystemModstamp\n" <>
+        "#{survivor},Acme,false,,2026-03-01T09:00:00.000+0000\n" <>
+        "#{merged},Acme duplicate,true,#{survivor},2026-03-01T09:01:00.000+0000\n" <>
+        "#{deleted},Gone,true,,2026-03-01T09:02:00.000+0000\n"
+    )
+
+    File.write!(
+      Path.join(dir, "manifest.json"),
+      Jason.encode!(%{
+        "runs" => [
+          %{"file" => "run-merged.csv", "rows" => 3, "fetched_at" => "2026-03-02T02:00:00Z"}
+        ]
+      })
+    )
+
+    FixtureCorpus.Auth.advance()
+    source = Info.source(Host.MergedCorpus, :salesforce)
+
+    assert {:ok, %{landed: 3}} =
+             Sync.run(
+               source: source,
+               stream: Info.stream_of(source, :merged_corpus),
+               source_record: AshDiscreteBusinessEvents.Fixtures.SourceRecord,
+               cursor: nil,
+               fetched_at: ~U[2026-03-02 02:00:00.000000Z],
+               transport: FixtureCorpus.Transport,
+               auth_provider: FixtureCorpus.Auth
+             )
+
+    assert [live] = Observations.history(survivor, :merged_corpus)
+
+    assert live.source_metadata |> Map.keys() |> Enum.filter(&(&1 in ["deleted", "merged_into"])) ==
+             []
+
+    assert [gone] = Observations.history(merged, :merged_corpus)
+    assert gone.source_metadata["deleted"] == true
+    assert gone.source_metadata["merged_into"] == survivor
+
+    assert [plain] = Observations.history(deleted, :merged_corpus)
+    assert plain.source_metadata["deleted"] == true
+    refute Map.has_key?(plain.source_metadata, "merged_into")
   end
 
   test "a malformed corpus run is refused, naming the file", %{dir: dir} do

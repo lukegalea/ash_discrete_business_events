@@ -37,6 +37,14 @@ defmodule AshDiscreteBusinessEvents.Adapters.Adapter do
       stamps such a version `source_metadata["deleted"] = true`, the one
       deletion marker downstream code reads, whatever the source calls
       its flag. An adapter without it never marks a row deleted.
+    * `merged_into/2` (optional) — for a row the source reports as
+      deleted BECAUSE it was merged into another record (Salesforce:
+      `MasterRecordId`), the survivor's external id; otherwise `nil`. The
+      sync runner stamps such a version `source_metadata["merged_into"] =
+      <survivor id>` next to `"deleted" => true`, so downstream code tells
+      "deleted because merged into X" from a plain deletion without
+      knowing the source's field. An adapter without it never marks a
+      merge.
 
   ## The boundary's invariants, fixed by design and not up to the adapter
 
@@ -93,5 +101,15 @@ defmodule AshDiscreteBusinessEvents.Adapters.Adapter do
   @callback deleted?(AshDiscreteBusinessEvents.Dsl.Source.Stream.t(), record :: map()) ::
               boolean()
 
-  @optional_callbacks deleted?: 2
+  @doc """
+  The external id of the record `record` (a row as fetched) was merged
+  into, or `nil` when the row is not a merged-away row. Only consulted
+  for a row `deleted?/2` reports as deleted. The sync runner stamps such
+  a version `source_metadata["merged_into"] = survivor_id`, next to
+  `"deleted" => true`.
+  """
+  @callback merged_into(AshDiscreteBusinessEvents.Dsl.Source.Stream.t(), record :: map()) ::
+              String.t() | nil
+
+  @optional_callbacks deleted?: 2, merged_into: 2
 end

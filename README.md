@@ -644,6 +644,16 @@ decide. Because the flag is the only signal, a `query_all` stream whose
 `select` omits `IsDeleted` is refused at its first sync rather than
 landing deleted rows that look live.
 
+**Merged records.** Salesforce merges duplicates: the losing record is
+deleted and its `MasterRecordId` names the survivor. Add `MasterRecordId`
+to the `select`, and the version a merged-away row lands also carries
+`source_metadata["merged_into"] = "<survivor id>"` next to
+`"deleted" => true` — the one merge marker to read downstream, whatever
+the source calls its field (an adapter reports it through the optional
+`merged_into/2` callback). A plain deletion carries only `"deleted"`, a
+live or restored version neither, and a deleted row whose `MasterRecordId`
+is empty is a plain deletion. The raw payload is untouched.
+
 ```elixir
 # the sync job template (the host's Oban job calls this):
 {:ok, summary} =

@@ -41,7 +41,7 @@ defmodule AshDiscreteBusinessEvents.SalesforceBulk20QueryAllTest do
         end
 
         stream :task do
-          select "SELECT Id, Subject, IsDeleted, SystemModstamp FROM Task"
+          select "SELECT Id, Subject, IsDeleted, MasterRecordId, SystemModstamp FROM Task"
           query_all(true)
         end
 
@@ -227,6 +227,97 @@ defmodule AshDiscreteBusinessEvents.SalesforceBulk20QueryAllTest do
 
       # The source's own flag stays in the payload as sent.
       assert gone.raw_payload["IsDeleted"] == "true"
+    end
+
+    test "a merged row stamps both markers; a plain delete only `deleted`; a restored one neither" do
+      id = "00T" <> String.pad_leading("#{System.unique_integer([:positive])}", 12, "0")
+      survivor = "00T" <> String.pad_leading("#{System.unique_integer([:positive])}", 12, "0")
+
+      assert {:ok, %{cursor: cursor}} =
+               sync(:task, [task_row(id, %{})], ~U[2026-10-01 15:00:00.000000Z])
+
+      merged =
+        task_row(id, %{
+          "IsDeleted" => "true",
+          "MasterRecordId" => survivor,
+          "SystemModstamp" => "2026-10-02T09:30:00.000+0000"
+        })
+
+      assert {:ok, %{cursor: cursor}} =
+               sync(:task, [merged], ~U[2026-10-02 10:00:00.000000Z], cursor: cursor)
+
+      restored =
+        task_row(id, %{
+          "IsDeleted" => "false",
+          "MasterRecordId" => "",
+          "SystemModstamp" => "2026-10-03T09:30:00.000+0000"
+        })
+
+      assert {:ok, _} = sync(:task, [restored], ~U[2026-10-03 10:00:00.000000Z], cursor: cursor)
+
+      assert [live, gone, back] = Observations.history(id, :task)
+      refute Map.has_key?(live.source_metadata, "merged_into")
+      assert gone.source_metadata["deleted"] == true
+      assert gone.source_metadata["merged_into"] == survivor
+      refute Map.has_key?(back.source_metadata, "deleted")
+      refute Map.has_key?(back.source_metadata, "merged_into")
+
+      # The raw payload is untouched.
+      assert gone.raw_payload["MasterRecordId"] == survivor
+      assert gone.raw_payload["IsDeleted"] == "true"
+    end
+
+    test "a plain delete, or a delete with an empty MasterRecordId, stamps only `deleted`" do
+      plain = "00T" <> String.pad_leading("#{System.unique_integer([:positive])}", 12, "0")
+      empty = "00T" <> String.pad_leading("#{System.unique_integer([:positive])}", 12, "0")
+
+      assert {:ok, %{landed: 2}} =
+               sync(
+                 :task,
+                 [
+                   task_row(plain, %{"IsDeleted" => "true"}),
+                   task_row(empty, %{"IsDeleted" => "true", "MasterRecordId" => ""})
+                 ],
+                 ~U[2026-10-02 10:00:00.000000Z]
+               )
+
+      for id <- [plain, empty] do
+        assert [gone] = Observations.history(id, :task)
+        assert gone.source_metadata["deleted"] == true
+        refute Map.has_key?(gone.source_metadata, "merged_into")
+      end
+    end
+
+    test "a live row carrying a MasterRecordId is not a merge" do
+      id = "00T" <> String.pad_leading("#{System.unique_integer([:positive])}", 12, "0")
+
+      assert {:ok, %{landed: 1}} =
+               sync(
+                 :task,
+                 [task_row(id, %{"MasterRecordId" => "00T1"})],
+                 ~U[2026-10-02 10:00:00.000000Z]
+               )
+
+      assert [live] = Observations.history(id, :task)
+      refute Map.has_key?(live.source_metadata, "deleted")
+      refute Map.has_key?(live.source_metadata, "merged_into")
+    end
+
+    test "Bulk 2.0 reads the survivor off MasterRecordId of a deleted row only" do
+      stream = Info.stream_of(Info.source(Host.QueryAll, :salesforce), :task)
+      deleted = %{"IsDeleted" => "true"}
+
+      assert SalesforceBulk20.merged_into(stream, Map.put(deleted, "MasterRecordId", "00T9")) ==
+               "00T9"
+
+      assert SalesforceBulk20.merged_into(stream, Map.put(deleted, "MasterRecordId", "")) == nil
+      assert SalesforceBulk20.merged_into(stream, Map.put(deleted, "MasterRecordId", nil)) == nil
+      assert SalesforceBulk20.merged_into(stream, deleted) == nil
+
+      assert SalesforceBulk20.merged_into(stream, %{
+               "IsDeleted" => "false",
+               "MasterRecordId" => "00T9"
+             }) == nil
     end
 
     test "Bulk 2.0 reads a deletion off IsDeleted, as the CSV or as a boolean" do

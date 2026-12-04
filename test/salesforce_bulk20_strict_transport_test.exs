@@ -141,6 +141,23 @@ defmodule AshDiscreteBusinessEvents.SalesforceBulk20StrictTransportTest do
     end
   end
 
+  test "a merged row (deleted, with MasterRecordId) is hidden from query and served by queryAll" do
+    StrictTransport.stage([
+      row("001A", 0, %{"MasterRecordId" => ""}),
+      row("001B", 1, %{"IsDeleted" => "true", "MasterRecordId" => "001A"})
+    ])
+
+    select = "SELECT Id, IsDeleted, MasterRecordId, SystemModstamp FROM Account"
+
+    assert {:ok, plain} = fetch(stream(select: select))
+    assert ids(plain) == ["001A"]
+
+    assert {:ok, all} = fetch(stream(select: select, query_all: true))
+
+    assert Enum.map(all.records, &{&1["Id"], &1["IsDeleted"], &1["MasterRecordId"]}) ==
+             [{"001A", "false", ""}, {"001B", "true", "001A"}]
+  end
+
   test "rows come back projected onto the selected fields, in SystemModstamp, Id order" do
     StrictTransport.stage([row("001B", 5), row("001A", 5), row("001C", 1, %{"Name" => nil})])
 
