@@ -216,7 +216,17 @@ platform through.
   `WHERE (<where>) AND (<cursor condition>)`. It is TRUSTED SOURCE CODE,
   spliced into the query verbatim: write it in the DSL, never build it
   from user input or runtime values. The `select` itself carries no
-  WHERE.
+  WHERE. It applies to every sync, so never make it relative to the
+  clock (`LAST_N_DAYS`, `TODAY`): a sliding filter stops reading a record
+  that ages out (its later edits never land) and makes what a stream
+  holds depend on when each run happened.
+- **`initial_window` on a stream** bounds the first sync instead
+  (`initial_window "CreatedDate = LAST_N_DAYS:730"`): ANDed in after
+  `where` while the stream has no cursor position, for every batch of
+  that backfill across runs (the cursor carries `"initial_window" =>
+  true` until a batch catches up), then never again: later syncs follow
+  the cursor alone, so an old record lands when it is next edited. A
+  `nil` cursor is a first sync again. Persist the cursor as returned.
 - **Rows land exactly as fetched.** There is no per-stream rewrite
   before landing: normalise values in a mapping (`map … type:`,
   `decode`, `digest … normalize:`), so the raw layer stays raw and
@@ -231,22 +241,29 @@ platform through.
 
 ## Region per record
 
-- A source is one region (`region`) unless it declares a
-  `region_resolver {Module, :function, args}`: `Sync` then calls
+- A stream lands in its source's one `region` unless a
+  `region_resolver {Module, :function, args}` applies: `Sync` then calls
   `apply(Module, :function, [raw_row | args])` for every row before its
-  batch lands. `{:ok, region}` must name `region` or one of the source's
+  batch lands. `{:ok, region}` must name `region` or one of the allowed
   `regions`; the row lands there, tagged with that region's name.
+- Declare `region_resolver` and `regions` on the source (every stream)
+  or on a stream (that stream only). A stream's setting wins over the
+  source's; what a stream does not declare comes from the source. When
+  one object decides the region (say, an account), put the resolver on
+  its stream rather than splitting it into a second source: the source
+  name is part of every downstream identity.
 - A row whose resolver returns `{:error, reason}` or anything else, or
-  names a region the source does not allow, is **refused**: it lands
+  names a region the stream does not allow, is **refused**: it lands
   nowhere (never under a default) and is reported in the summary's
   `refused` (`%{external_id:, reason:}`). The cursor moves past it, so
   act on `refused`: fix the data or the resolver, then resync from an
   earlier cursor. A resolver that raises fails the run before its batch
   lands.
 - The resolver is code, not data: the function lives in your
-  application. With a resolver, `Sync.run/1` refuses `:region` and
-  `:residency_tag`; `regions` without a resolver is a compile error.
-  Without a resolver nothing changes: every row lands in `region`.
+  application. For a stream with a resolver, `Sync.run/1` refuses
+  `:region` and `:residency_tag`; `regions` that no resolver can use
+  are a compile error. Without a resolver nothing changes: every row
+  lands in `region`.
 
 ## Working with projections (BIZEV-8)
 
@@ -363,6 +380,13 @@ platform through.
 - The stream's `select` MUST include `IsDeleted`. A `query_all` stream
   whose rows carry no `IsDeleted` fails the sync visibly before anything
   lands — never land a deleted row that looks live.
+- An object that can merge (Account, Contact, Lead, …: the host's call)
+  gets `merges true` on its stream: the host then does not compile
+  unless the stream is `query_all true` and its `select` names
+  `MasterRecordId` — without the field a merge lands as a plain
+  deletion. Leave the flag off for objects that cannot merge; nothing is
+  checked for them. Adapters check their own merge field through the
+  optional `stream_problems/1` callback.
 - Switching an existing stream to `query_all` leaves landed rows alone
   and keeps the cursor, so only deletions after the cursor appear. To
   pick up earlier ones, reset the cursor deliberately (`reset_cursor`).
