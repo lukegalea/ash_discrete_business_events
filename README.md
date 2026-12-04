@@ -301,8 +301,7 @@ reader could reverse without the secret. An unkeyed hash of an email or
 phone number can be reversed by guessing candidates; a keyed one cannot.
 
 ```elixir
-digest :email_digest, from: "ContactEmail", normalize: :email,
-  secret: {MyApp.Secrets, :digest_key, []}
+digest :email_digest, from: "ContactEmail", normalize: :email
 digest :phone_digest, from: "ContactPhone", normalize: :phone
 ```
 
@@ -311,14 +310,16 @@ digest :phone_digest, from: "ContactPhone", normalize: :phone
   (unchanged).
 - A nil or blank value gives no digest: the target is not written, like
   every other operator.
-- The secret is a `{module, function, args}` the host owns, on the
-  operator or once in `config :ash_discrete_business_events,
-  :digest_secret, {module, function, args}`. The function returns a
-  binary of **at least 32 bytes** and is **called each time a digest is
-  computed** — never compiled in, never cached, never stored on the
-  mapping artifact (only the call is). A missing or short secret, or a
-  function that raises or returns a non-binary, fails the run with a
-  clear error; there is no unkeyed fallback.
+- The secret is a `{module, function, args}` the host owns, set once in
+  `config :ash_discrete_business_events, :digest_secret, {module,
+  function, args}`. The function returns a binary of **at least 32
+  bytes** and is **called each time a digest is computed** — never
+  compiled in, never cached, never stored on the mapping artifact. A
+  missing or short secret, or a function that raises or returns a
+  non-binary, fails the run with a clear error; there is no unkeyed
+  fallback. The operator has no `secret:` option, and a stored artifact
+  that carries one fails validation: a mapping version is data, and data
+  must not choose a function for the system to run.
 - The target name must end in `_digest`. A personal-data name plus
   `_digest` (`email_digest`) is accepted from the `digest` operator and
   refused from any other (see the guard under *Retention & GDPR*).

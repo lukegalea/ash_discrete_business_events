@@ -127,7 +127,7 @@ defmodule AshDiscreteBusinessEvents.Mappings.Digest do
   end
 
   defp resolve({module, function, args})
-      when is_atom(module) and is_atom(function) and is_list(args) do
+       when is_atom(module) and is_atom(function) and is_list(args) do
     case call(module, function, args) do
       {:ok, key} when is_binary(key) and byte_size(key) >= @min_secret_bytes ->
         {:ok, key}

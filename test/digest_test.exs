@@ -36,12 +36,24 @@ defmodule AshDiscreteBusinessEvents.DigestTest do
      "f2784317156bec33396ff2924df4d8803eee912671d4b50c402cecc22446fa9b"}
   ]
 
+  # Every test starts with the vector secret configured and puts the
+  # application env back as it found it.
   setup do
+    previous = Application.fetch_env(:ash_discrete_business_events, :digest_secret)
+    put_secret(@secret)
+
     on_exit(fn ->
-      Application.delete_env(:ash_discrete_business_events, :digest_secret)
+      case previous do
+        {:ok, value} -> put_secret(value)
+        :error -> Application.delete_env(:ash_discrete_business_events, :digest_secret)
+      end
+
       Application.delete_env(:ash_discrete_business_events, :test_digest_secret)
     end)
   end
+
+  defp put_secret(value),
+    do: Application.put_env(:ash_discrete_business_events, :digest_secret, value)
 
   defmodule Host.Digests do
     use AshDiscreteBusinessEvents, domains: [AshDiscreteBusinessEvents.Fixtures.Domain]
@@ -90,7 +102,7 @@ defmodule AshDiscreteBusinessEvents.DigestTest do
   defp contact_artifact,
     do: Host.Digests |> Info.mapping(:contact_seen) |> Compiler.compile() |> elem(0)
 
-  defp digest_artifact(target, normalize, secret \\ nil) do
+  defp digest_artifact(target, normalize, extra \\ %{}) do
     op =
       %{
         "op" => "digest",
@@ -99,9 +111,7 @@ defmodule AshDiscreteBusinessEvents.DigestTest do
         "normalize" => normalize,
         "type" => "string"
       }
-      |> then(fn op ->
-        if secret, do: Map.put(op, "secret", secret), else: op
-      end)
+      |> Map.merge(extra)
 
     %{
       "mapping_name" => "contact_seen",
@@ -191,15 +201,15 @@ defmodule AshDiscreteBusinessEvents.DigestTest do
 
   describe "the secret" do
     test "is called every time a digest is computed, never cached" do
+      put_secret({DigestSecret, :current, []})
+
       Application.put_env(
         :ash_discrete_business_events,
         :test_digest_secret,
         DigestSecret.key_of("a")
       )
 
-      secret = {DigestSecret, :current, []}
-
-      {:ok, first} = Digest.digest("x@example.com", :email, secret)
+      {:ok, first} = Digest.digest("x@example.com", :email)
 
       Application.put_env(
         :ash_discrete_business_events,
@@ -207,18 +217,19 @@ defmodule AshDiscreteBusinessEvents.DigestTest do
         DigestSecret.key_of("b")
       )
 
-      {:ok, second} = Digest.digest("x@example.com", :email, secret)
+      {:ok, second} = Digest.digest("x@example.com", :email)
 
       refute first == second
     end
 
     test "args reach the function" do
-      assert {:ok, digest} = Digest.digest("x", :none, {DigestSecret, :key_of, ["k"]})
+      put_secret({DigestSecret, :key_of, ["k"]})
+      assert {:ok, digest} = Digest.digest("x", :none)
+      put_secret(@secret)
       assert {:ok, ^digest} = Digest.digest("x", :none)
     end
 
-    test "the package configuration is the default when the operator names none" do
-      Application.put_env(:ash_discrete_business_events, :digest_secret, @secret)
+    test "the run takes the configured secret, for an artifact with no secret of its own" do
       artifact = digest_artifact("email_digest", "email")
 
       assert {:ok, %{data: %{"email_digest" => digest}}} =
@@ -227,20 +238,10 @@ defmodule AshDiscreteBusinessEvents.DigestTest do
       assert digest == elem(Enum.at(@vectors, 0), 3)
     end
 
-    test "an operator's own secret wins over the package configuration" do
-      Application.put_env(
-        :ash_discrete_business_events,
-        :digest_secret,
-        {DigestSecret, :key_of, ["z"]}
-      )
-
-      assert {:ok, canonical} = Compiler.run(contact_artifact(), payload())
-      assert canonical.data["email_digest"] == elem(Enum.at(@vectors, 0), 3)
-    end
-
-    test "the artifact carries the call, never the key, and survives the database round-trip" do
+    test "the artifact carries no secret and survives the database round-trip" do
       artifact = contact_artifact()
       refute inspect(artifact) =~ DigestSecret.key()
+      refute inspect(artifact) =~ "DigestSecret"
 
       stored = artifact |> Jason.encode!() |> Jason.decode!()
       assert stored == artifact
@@ -250,6 +251,8 @@ defmodule AshDiscreteBusinessEvents.DigestTest do
     end
 
     test "none configured: the run fails, naming the remedy" do
+      Application.delete_env(:ash_discrete_business_events, :digest_secret)
+
       assert {:error, message} =
                run_digest(digest_artifact("email_digest", "email"), "a@example.com")
 
@@ -258,33 +261,40 @@ defmodule AshDiscreteBusinessEvents.DigestTest do
     end
 
     test "none configured: a blank value does not hide the misconfiguration" do
+      Application.delete_env(:ash_discrete_business_events, :digest_secret)
       assert {:error, message} = run_digest(digest_artifact("email_digest", "email"), "  ")
       assert message =~ "no digest secret"
     end
 
     test "a short secret fails the run" do
-      artifact =
-        digest_artifact("email_digest", "email", %{
-          "module" => "Elixir.AshDiscreteBusinessEvents.Fixtures.DigestSecret",
-          "function" => "short",
-          "args" => []
-        })
+      put_secret({DigestSecret, :short, []})
 
-      assert {:error, message} = run_digest(artifact, "a@example.com")
+      assert {:error, message} =
+               run_digest(digest_artifact("email_digest", "email"), "a@example.com")
+
       assert message =~ "too short (31 bytes; at least 32 required)"
     end
 
+    test "a configured value that is not a {module, function, args} fails the run" do
+      put_secret("hunter2")
+      assert {:error, message} = Digest.digest("x", :none)
+      assert message =~ "must be a {module, function, args}"
+    end
+
     test "a secret that is not a binary fails the run" do
-      assert {:error, message} = Digest.digest("x", :none, {DigestSecret, :not_binary, []})
+      put_secret({DigestSecret, :not_binary, []})
+      assert {:error, message} = Digest.digest("x", :none)
       assert message =~ "must be a binary"
     end
 
     test "a provider that raises or is not defined fails the run, without echoing anything" do
-      assert {:error, raised} = Digest.digest("x", :none, {DigestSecret, :unavailable, []})
+      put_secret({DigestSecret, :unavailable, []})
+      assert {:error, raised} = Digest.digest("x", :none)
       assert raised =~ "unavailable"
       refute raised =~ "unreachable"
 
-      assert {:error, missing} = Digest.digest("x", :none, {DigestSecret, :nope, []})
+      put_secret({DigestSecret, :nope, []})
+      assert {:error, missing} = Digest.digest("x", :none)
       assert missing =~ "not defined"
     end
   end
@@ -424,11 +434,23 @@ defmodule AshDiscreteBusinessEvents.DigestTest do
       assert problem =~ "normalize must be one of"
     end
 
-    test "a digest secret that is not a {module, function, args} fails validation" do
-      assert {:error, [problem]} =
-               Compiler.verify(digest_artifact("email_digest", "email", "hunter2"))
+    test "a stored artifact that carries a `secret` on a digest op fails validation" do
+      for secret <- [
+            %{"module" => "Elixir.System", "function" => "cmd", "args" => ["true", []]},
+            %{
+              "module" => "Elixir.AshDiscreteBusinessEvents.Fixtures.DigestSecret",
+              "function" => "key",
+              "args" => []
+            },
+            "hunter2",
+            nil
+          ] do
+        artifact = digest_artifact("email_digest", "email", %{"secret" => secret})
 
-      assert problem =~ "secret must be a {module, function, args}"
+        assert {:error, [problem]} = Compiler.verify(artifact)
+        assert problem =~ "carries no `secret`"
+        assert problem =~ ":digest_secret"
+      end
     end
 
     test "non-personal targets are unaffected, and `unmapped_because` still names a gap" do

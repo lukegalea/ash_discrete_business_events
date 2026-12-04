@@ -282,11 +282,13 @@ platform through.
   writes the lowercase hex HMAC-SHA256 of the normalised value (`:email`:
   trim, lowercase; `:phone`: keep a leading `+`, drop other non-digits).
   A nil or blank value writes nothing. The secret is a host
-  `{module, function, args}` on the operator or in
-  `config :ash_discrete_business_events, :digest_secret`, returning at
-  least 32 bytes and called each time — never compiled in, never cached,
-  never put on an artifact. A missing or short secret fails the run;
-  never add an unkeyed fallback. Rotating the secret changes every
+  `{module, function, args}` in
+  `config :ash_discrete_business_events, :digest_secret` and nowhere else
+  (no `secret:` option; a stored artifact carrying one fails validation —
+  mapping versions are data and must not choose a function to run). It
+  returns at least 32 bytes and is called each time — never compiled in,
+  never cached, never put on an artifact. A missing or short secret fails
+  the run; never add an unkeyed fallback. Rotating the secret changes every
   digest. Same contract as `ash_mdm`, so digests compare equal across the
   two (test vectors are in `test/digest_test.exs`).
 - `region` is required on every source (§6). A source without a region
