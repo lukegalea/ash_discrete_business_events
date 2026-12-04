@@ -10,7 +10,7 @@ defmodule AshDiscreteBusinessEvents.Adapters.Sync do
   emit lineage COMPLETE with facet-level counts — or FAIL, loudly, at
   budget exhaustion or any transport failure. **The feed pauses, it does
   not degrade**: a failed sync leaves the cursor where the last
-  completed batch ended, and the next sync resumes strictly after it.
+  completed batch ended, and the next sync resumes from it.
 
   Cursor state is DATA: the caller passes the water mark (`:cursor`) it
   keeps on its sync-run record, and the summary returns the cursor to
@@ -32,10 +32,31 @@ defmodule AshDiscreteBusinessEvents.Adapters.Sync do
       a `region_resolver` takes neither: each record's region is its own.
     * `:lineage_job` — a `Lineage.job/2` descriptor; `nil` (tests) skips
       lineage emission.
+    * `:sync_run` — the caller's reference for this run (its sync-run
+      record's id: a string or an integer). Stamped on every version the
+      run lands as `source_metadata["sync_run"]`, and returned in the
+      summary; see "The versions a run landed". Without it nothing is
+      stamped.
     * `:max_batches` — safety cap on batches per run (default 100).
     * `:limit` — per-batch record cap handed to the adapter.
+    * `:adapter_opts` — further options handed to the adapter's
+      `fetch_batch/5` on every batch (for Bulk 2.0: `:max_polls`,
+      `:poll_backoff`, `:sleep`).
     * `:adapter`, `:auth_provider` — overrides (tests; otherwise the
       source's `adapter` and the configured auth edge).
+
+  ## Normalising rows
+
+  A stream with `normalize {module, function, args}` has each row
+  rewritten before it lands: `apply(module, function, [row | args])`
+  returns `{:ok, row}` and that row is what lands (and what the
+  `region_resolver` sees). `{:error, reason}` refuses the row with
+  `{:normalize_error, reason}`; any other answer (or a row that is not a
+  map) with `{:invalid_normalize_return, answer}`. A refused row never
+  lands, half-normalised or otherwise, and is reported in `refused`; the
+  cursor still moves past it. A normaliser that raises fails the run
+  before its batch lands anything. The identity (`Id`) and the cursor
+  value are read from the row as fetched.
 
   ## Region per record
 
@@ -52,22 +73,39 @@ defmodule AshDiscreteBusinessEvents.Adapters.Sync do
   an earlier cursor), not a stall for every later row. A resolver that
   raises fails the run before the batch lands anything.
 
+  ## The versions a run landed
+
+  With `:sync_run`, every version the run lands carries the reference in
+  `source_metadata["sync_run"]`. An identical re-observation lands
+  nothing, so it keeps the reference of the run that DID land it: the
+  versions stamped with a run's reference are exactly the versions that
+  run landed. `landed_versions/2` selects them — every version, the
+  ones a later run has since superseded included — for a downstream step
+  (map, project, notify) that works on what one run brought in.
+
   ## Returns
 
-    * `{:ok, %{landed:, batches:, cursor:, api_calls_used:, refused:}}` —
-      landed counts NEW periods (identical re-observations are temporal
-      no-ops and don't count); `cursor` is the resume point to persist;
-      `refused` lists the refused rows in order, each
+    * `{:ok, %{landed:, batches:, cursor:, api_calls_used:, refused:,
+      sync_run:}}` — landed counts NEW periods (identical re-observations
+      are temporal no-ops and don't count); `cursor` is the resume point
+      to persist; `refused` lists the refused rows in order, each
       `%{external_id:, reason:}` with `reason` one of
+      `{:normalize_error, term}`, `{:invalid_normalize_return, term}`,
       `{:resolver_error, term}`, `{:region_not_allowed, region}` or
-      `{:invalid_resolver_return, term}` (always `[]` without a resolver).
+      `{:invalid_resolver_return, term}` (always `[]` without a
+      normaliser or a resolver); `sync_run` is the `:sync_run` given, or
+      `nil`.
     * `{:error, term}` — the job failed visibly. `Adapters.BudgetExhausted`
-      carries what the completed portion achieved (`landed`, `cursor`,
-      `refused`).
+      and `Adapters.JobTimeout` (the source's job did not complete within
+      the adapter's poll limit) carry what the completed portion achieved
+      (`landed`, `cursor`, `refused`); park the cursor there.
   """
+
+  import Ecto.Query, only: [from: 2]
 
   alias AshDiscreteBusinessEvents.Adapters.AuthProvider
   alias AshDiscreteBusinessEvents.Adapters.BudgetExhausted
+  alias AshDiscreteBusinessEvents.Adapters.JobTimeout
   alias AshDiscreteBusinessEvents.Dsl.Source
   alias AshDiscreteBusinessEvents.Lineage
 
@@ -80,7 +118,8 @@ defmodule AshDiscreteBusinessEvents.Adapters.Sync do
              batches: pos_integer(),
              cursor: map(),
              api_calls_used: non_neg_integer(),
-             refused: [%{external_id: String.t(), reason: term()}]
+             refused: [%{external_id: String.t(), reason: term()}],
+             sync_run: String.t() | integer() | nil
            }}
           | {:error, term()}
   def run(opts) do
@@ -147,6 +186,7 @@ defmodule AshDiscreteBusinessEvents.Adapters.Sync do
     cursor = Keyword.get(opts, :cursor)
     max_batches = Keyword.get(opts, :max_batches, @default_max_batches)
     refuse_run_wide_region(source, opts)
+    sync_run = sync_run!(opts)
     region = Keyword.get(opts, :region, source.region)
     residency_tag = Keyword.get(opts, :residency_tag, to_string(region))
     fetched_at = Keyword.get(opts, :fetched_at) || DateTime.utc_now()
@@ -160,6 +200,9 @@ defmodule AshDiscreteBusinessEvents.Adapters.Sync do
       region: region,
       residency_tag: residency_tag,
       resolver: source.region_resolver,
+      normalizer: Map.get(stream, :normalize),
+      sync_run: sync_run,
+      adapter_opts: Keyword.get(opts, :adapter_opts, []),
       allowed_regions: Source.allowed_regions(source),
       fetched_at: fetched_at,
       limit: Keyword.get(opts, :limit),
@@ -185,6 +228,7 @@ defmodule AshDiscreteBusinessEvents.Adapters.Sync do
     batch_opts =
       [limit: state.limit, api_calls_used: state.api_calls_used, transport: state.transport]
       |> Enum.reject(fn {_k, v} -> is_nil(v) end)
+      |> Keyword.merge(state.adapter_opts)
 
     case state.adapter.fetch_batch(
            state.source,
@@ -219,6 +263,13 @@ defmodule AshDiscreteBusinessEvents.Adapters.Sync do
             refused: state.refused
         }
 
+      {:error, :job_timeout} ->
+        raise JobTimeout,
+          landed: state.landed,
+          batches: state.batches,
+          cursor: last_completed_cursor(state),
+          refused: state.refused
+
       {:error, reason} ->
         raise "sync batch failed: #{inspect(reason)}"
     end
@@ -240,31 +291,54 @@ defmodule AshDiscreteBusinessEvents.Adapters.Sync do
   # Records land through the LAND action — the typed boundary where
   # admission, idempotency and lineage attach (§1.2). A record that opens
   # a new period counts as landed; an identical re-observation is a
-  # temporal no-op and does not. Regions are resolved for the whole batch
-  # before anything lands.
+  # temporal no-op and does not. Rows are normalised and their regions
+  # resolved for the whole batch before anything lands.
   defp land_records(state, records) do
-    {admitted, refused} = admit_regions(state, records)
+    {admitted, refused} = admit(state, records)
 
-    {Enum.count(admitted, fn {record, target} -> land_record(state, record, target) end), refused}
+    landed =
+      Enum.count(admitted, fn {record, payload, target} ->
+        land_record(state, record, payload, target)
+      end)
+
+    {landed, refused}
   end
 
-  defp admit_regions(%{resolver: nil} = state, records) do
-    {Enum.map(records, &{&1, {state.region, state.residency_tag}}), []}
+  defp admit(%{resolver: nil, normalizer: nil} = state, records) do
+    {Enum.map(records, &{&1, &1, {state.region, state.residency_tag}}), []}
   end
 
-  defp admit_regions(state, records) do
+  defp admit(state, records) do
     {admitted, refused} =
       Enum.reduce(records, {[], []}, fn record, {admitted, refused} ->
-        case resolve_region(state, record) do
-          {:ok, region} ->
-            {[{record, {region, Atom.to_string(region)}} | admitted], refused}
-
+        with {:ok, payload} <- normalize(state, record),
+             {:ok, target} <- admit_region(state, payload) do
+          {[{record, payload, target} | admitted], refused}
+        else
           {:refused, reason} ->
             {admitted, [%{external_id: external_id(state, record), reason: reason} | refused]}
         end
       end)
 
     {Enum.reverse(admitted), Enum.reverse(refused)}
+  end
+
+  defp normalize(%{normalizer: nil}, record), do: {:ok, record}
+
+  defp normalize(%{normalizer: {module, function, args}}, record) do
+    case apply(module, function, [record | args]) do
+      {:ok, normalized} when is_map(normalized) -> {:ok, normalized}
+      {:error, reason} -> {:refused, {:normalize_error, reason}}
+      other -> {:refused, {:invalid_normalize_return, other}}
+    end
+  end
+
+  defp admit_region(%{resolver: nil} = state, _payload),
+    do: {:ok, {state.region, state.residency_tag}}
+
+  defp admit_region(state, payload) do
+    with {:ok, region} <- resolve_region(state, payload),
+         do: {:ok, {region, Atom.to_string(region)}}
   end
 
   defp resolve_region(%{resolver: {module, function, args}} = state, record) do
@@ -282,7 +356,7 @@ defmodule AshDiscreteBusinessEvents.Adapters.Sync do
     end
   end
 
-  defp land_record(state, record, {region, residency_tag}) do
+  defp land_record(state, record, payload, {region, residency_tag}) do
     landed =
       state.source_record.land!(%{
         source: state.source.name,
@@ -290,10 +364,10 @@ defmodule AshDiscreteBusinessEvents.Adapters.Sync do
         external_id: external_id(state, record),
         region: region,
         residency_tag: residency_tag,
-        raw_payload: record,
+        raw_payload: payload,
         cursor: %{to_string(state.source.cursor) => Map.get(record, cursor_field(state))},
         fetched_at: state.fetched_at,
-        source_metadata: %{"adapter" => inspect(state.adapter)}
+        source_metadata: source_metadata(state)
       })
 
     # A NEW period carries the WRITE's recorded_at (the temporal
@@ -303,6 +377,23 @@ defmodule AshDiscreteBusinessEvents.Adapters.Sync do
     # the signal: a transition's new version reuses the identity's row
     # id, and the split-off history re-inserts with it.)
     DateTime.compare(landed.recorded_at, state.run_started_at) != :lt
+  end
+
+  defp source_metadata(%{sync_run: nil} = state), do: %{"adapter" => inspect(state.adapter)}
+
+  defp source_metadata(state),
+    do: %{"adapter" => inspect(state.adapter), "sync_run" => state.sync_run}
+
+  defp sync_run!(opts) do
+    case Keyword.get(opts, :sync_run) do
+      run when is_nil(run) or is_binary(run) or is_integer(run) ->
+        run
+
+      other ->
+        raise ArgumentError,
+              "`:sync_run` must be a string or an integer (the sync-run record's id); " <>
+                "got #{inspect(other)}"
+    end
   end
 
   defp external_id(_state, record), do: Map.fetch!(record, "Id")
@@ -319,7 +410,38 @@ defmodule AshDiscreteBusinessEvents.Adapters.Sync do
       batches: state.batches,
       cursor: state.cursor,
       api_calls_used: state.api_calls_used,
-      refused: state.refused
+      refused: state.refused,
+      sync_run: state.sync_run
     }
+  end
+
+  @doc """
+  Every version of `source_record` that the run `sync_run` landed (see
+  "The versions a run landed"), oldest observation first — the versions
+  a later run has since superseded included.
+
+  Reads the table's history directly, as `Mappings.Backfill` does: a
+  temporal read through Ash returns the versions valid at one instant,
+  never a run's worth of history, so this read does not pass through the
+  resource's policies. Call it where the caller is already entitled to
+  the raw layer (the sync job, a derivation run). For a policy-governed
+  read of the CURRENT versions a run landed, filter the resource's read
+  on `source_metadata["sync_run"]` instead.
+
+  The rows are the resource's structs. On a large raw table, index the
+  reference: `CREATE INDEX … ON <table> ((source_metadata->>'sync_run'))`.
+  """
+  @spec landed_versions(module(), String.t() | integer()) :: [struct()]
+  def landed_versions(source_record, sync_run)
+      when is_binary(sync_run) or is_integer(sync_run) do
+    repo = AshPostgres.DataLayer.Info.repo(source_record)
+    reference = to_string(sync_run)
+
+    repo.all(
+      from(s in source_record,
+        where: fragment("?->>'sync_run'", s.source_metadata) == ^reference,
+        order_by: [asc: s.fetched_at, asc: s.external_id, asc: fragment("lower(?)", s.valid_at)]
+      )
+    )
   end
 end

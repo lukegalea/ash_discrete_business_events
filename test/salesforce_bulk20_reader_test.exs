@@ -4,9 +4,9 @@
 
 defmodule AshDiscreteBusinessEvents.SalesforceBulk20ReaderTest do
   @moduledoc """
-  The Bulk 2.0 reader against a strict fixture transport
-  (`Fixtures.StrictBulk20`: it answers the adapter's SOQL as an org
-  would and serves quoted CSV in small chunks):
+  The Bulk 2.0 reader against the strict fixture transport
+  (`Adapters.SalesforceBulk20.StrictTransport`: it answers the adapter's
+  SOQL as an org would and serves quoted CSV in small chunks):
 
     * quoted result fields land intact;
     * a `limit` that cuts a tie of equal `SystemModstamp`s loses no row —
@@ -19,10 +19,10 @@ defmodule AshDiscreteBusinessEvents.SalesforceBulk20ReaderTest do
 
   use ExUnit.Case, async: true
 
+  alias AshDiscreteBusinessEvents.Adapters.SalesforceBulk20.StrictTransport
   alias AshDiscreteBusinessEvents.Adapters.Sync
   alias AshDiscreteBusinessEvents.Fixtures.Observations
   alias AshDiscreteBusinessEvents.Fixtures.SourceRecord
-  alias AshDiscreteBusinessEvents.Fixtures.StrictBulk20
   alias AshDiscreteBusinessEvents.Info
 
   @moduletag :db
@@ -144,7 +144,7 @@ defmodule AshDiscreteBusinessEvents.SalesforceBulk20ReaderTest do
           source_record: SourceRecord,
           cursor: nil,
           fetched_at: ~U[2026-03-02 08:00:00.000000Z],
-          transport: StrictBulk20,
+          transport: StrictTransport,
           auth_provider: Auth
         ],
         opts
@@ -207,7 +207,7 @@ defmodule AshDiscreteBusinessEvents.SalesforceBulk20ReaderTest do
           |> Enum.with_index()
           |> Enum.map(fn {name, i} -> row(prefix, i, i, %{"Name" => name}) end)
 
-        StrictBulk20.stage(rows, chunk_bytes: 5, line_ending: unquote(line_ending))
+        StrictTransport.stage(rows, chunk_bytes: 5, line_ending: unquote(line_ending))
 
         assert {:ok, %{landed: 7}} = sync(:salesforce, :reader_account, [])
 
@@ -257,7 +257,7 @@ defmodule AshDiscreteBusinessEvents.SalesforceBulk20ReaderTest do
       test "limit #{limit}: every row lands exactly once across resumed runs" do
         prefix = id_prefix()
         rows = tied_rows(prefix)
-        StrictBulk20.stage(Enum.shuffle(rows))
+        StrictTransport.stage(Enum.shuffle(rows))
 
         {served, runs} = resumed_runs(:reader_account, unquote(limit))
 
@@ -275,7 +275,7 @@ defmodule AshDiscreteBusinessEvents.SalesforceBulk20ReaderTest do
       prefix = id_prefix()
       tie = for n <- 0..19, do: row(prefix, n, 5)
       later = for n <- 20..22, do: row(prefix, n, 6 + n)
-      StrictBulk20.stage(Enum.shuffle(tie ++ later))
+      StrictTransport.stage(Enum.shuffle(tie ++ later))
 
       assert {:ok, %{landed: 23, batches: 8, cursor: cursor}} =
                sync(:salesforce, :reader_account, limit: 3)
@@ -284,14 +284,15 @@ defmodule AshDiscreteBusinessEvents.SalesforceBulk20ReaderTest do
       all_ids = Enum.map(tie ++ later, & &1["Id"])
       assert Enum.sort(served) == Enum.sort(all_ids)
 
-      # Caught up: the cursor is the last stamp alone, strictly greater.
-      assert cursor == %{"SystemModstamp" => stamp(28)}
+      # Caught up: the cursor is the last stamp alone, less the stream's
+      # default 300 s lookback.
+      assert cursor == %{"SystemModstamp" => stamp(23)}
       assert length(landed_versions(all_ids, :reader_account)) == 23
     end
 
     test "a cut batch resumes after its last row's SystemModstamp and Id" do
       prefix = id_prefix()
-      StrictBulk20.stage(for n <- 0..4, do: row(prefix, n, 1))
+      StrictTransport.stage(for n <- 0..4, do: row(prefix, n, 1))
 
       assert {:ok, %{cursor: cursor}} =
                sync(:salesforce, :reader_account, limit: 2, max_batches: 1)
@@ -378,7 +379,7 @@ defmodule AshDiscreteBusinessEvents.SalesforceBulk20ReaderTest do
 
     test "the strict transport accepts the literal and refuses a quoted datetime" do
       prefix = id_prefix()
-      StrictBulk20.stage([row(prefix, 0, 0), row(prefix, 1, 30)])
+      StrictTransport.stage([row(prefix, 0, 0), row(prefix, 1, 30)])
 
       assert {:ok, %{landed: 1}} =
                sync(:salesforce, :reader_account,
@@ -388,7 +389,7 @@ defmodule AshDiscreteBusinessEvents.SalesforceBulk20ReaderTest do
       assert served_ids() == [prefix <> "001"]
 
       assert {:error, {:malformed_query, message}} =
-               StrictBulk20.create_query_job(
+               StrictTransport.create_query_job(
                  nil,
                  "SELECT Id FROM Account WHERE (SystemModstamp > '2026-03-01T09:10:00.000Z') " <>
                    "ORDER BY SystemModstamp, Id",
@@ -438,7 +439,7 @@ defmodule AshDiscreteBusinessEvents.SalesforceBulk20ReaderTest do
           row(prefix, n, if(n in 4..11, do: 4, else: n), %{"StageName" => stage})
         end
 
-      StrictBulk20.stage(rows,
+      StrictTransport.stage(rows,
         conditions: %{"StageName = 'Closed Won'" => &(&1["StageName"] == "Closed Won")}
       )
 
@@ -478,7 +479,7 @@ defmodule AshDiscreteBusinessEvents.SalesforceBulk20ReaderTest do
         row(prefix, 4, 4, %{"BillingCountry" => "ZZ"})
       ]
 
-      StrictBulk20.stage(rows)
+      StrictTransport.stage(rows)
 
       assert {:ok, summary} = sync(:salesforce_regional, :reader_regional_account, [])
       assert summary.landed == 2
@@ -500,14 +501,15 @@ defmodule AshDiscreteBusinessEvents.SalesforceBulk20ReaderTest do
         assert Observations.history(prefix <> n, :reader_regional_account) == []
       end
 
-      # The cursor moved past the refused rows; the report is the record.
-      assert summary.cursor == %{"SystemModstamp" => stamp(4)}
+      # The cursor moved past the refused rows (the last stamp, less the
+      # 300 s lookback); the report is the record.
+      assert summary.cursor == %{"SystemModstamp" => stamp(-1)}
     end
 
     test "a resolver that raises fails the run before its batch lands anything" do
       prefix = id_prefix()
 
-      StrictBulk20.stage([
+      StrictTransport.stage([
         row(prefix, 0, 0, %{"BillingCountry" => "US"}),
         row(prefix, 1, 1, %{"BillingCountry" => "XX"})
       ])
@@ -519,7 +521,7 @@ defmodule AshDiscreteBusinessEvents.SalesforceBulk20ReaderTest do
     end
 
     test "a run-wide :region or :residency_tag is refused" do
-      StrictBulk20.stage([])
+      StrictTransport.stage([])
 
       for opt <- [region: :ca, residency_tag: "ca"] do
         assert {:error, %ArgumentError{message: message}} =
@@ -531,7 +533,7 @@ defmodule AshDiscreteBusinessEvents.SalesforceBulk20ReaderTest do
 
     test "without a resolver, every row lands in the source's region (today's behaviour)" do
       prefix = id_prefix()
-      StrictBulk20.stage([row(prefix, 0, 0), row(prefix, 1, 1)])
+      StrictTransport.stage([row(prefix, 0, 0), row(prefix, 1, 1)])
 
       assert {:ok, %{landed: 2, refused: []}} = sync(:salesforce, :reader_account, [])
 

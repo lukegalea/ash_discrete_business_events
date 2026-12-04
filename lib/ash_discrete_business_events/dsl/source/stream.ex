@@ -15,12 +15,16 @@ defmodule AshDiscreteBusinessEvents.Dsl.Source.Stream do
             select: nil,
             where: nil,
             query_all: false,
+            lookback_seconds: 300,
+            normalize: nil,
             __spark_metadata__: nil
 
   @type t :: %__MODULE__{
           name: atom() | nil,
           select: String.t() | nil,
           where: String.t() | nil,
-          query_all: boolean()
+          query_all: boolean(),
+          lookback_seconds: non_neg_integer(),
+          normalize: {module(), atom(), [term()]} | nil
         }
 end
