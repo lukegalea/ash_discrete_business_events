@@ -100,13 +100,19 @@ platform through.
   own with `Retention.Migration.partition_by_month("<table>", months: [...])`
   — never copy the column list by hand. The identity exclusion is enforced
   per partition, DEFAULT included (`Retention.Migration.default_exclusion/1`
-  adds it to a table partitioned without it).
+  adds it to a table partitioned without it). The conversion locks the
+  plain table `ACCESS EXCLUSIVE` before it reads a row, so it must run
+  inside the migration's transaction: never `@disable_ddl_transaction`
+  on that migration.
 - Schedule `Retention.ensure_partitions!(repo, "<table>", months_ahead: n)`
   (an Oban cron worker in your app, daily is plenty): it keeps the current
   month and the next `n` partitioned, each with the identity exclusion,
   and moves rows that already landed in DEFAULT into their new month.
-  `Retention.ensure_partition!/2,3` does one month. Rows outside any
-  explicit month land in DEFAULT, which `purge_before/3` never drops.
+  `Retention.ensure_partition!/2,3` does one month. Both take a
+  transaction-level advisory lock keyed on the table, so running the
+  schedule on several nodes is safe; never wrap them in a lock of your
+  own. Rows outside any explicit month land in DEFAULT, which
+  `purge_before/3` never drops.
 - After partitioning, a codegen migration that re-creates the primary
   key or the identity on the parent fails on the partitioned table: edit
   such a migration by hand.
@@ -195,8 +201,11 @@ platform through.
   from that stamp alone, less the stream's `lookback_seconds` (default
   300): a row committed late, stamped at or below the largest stamp a
   job returned, is read by the next run, and the re-read overlap lands
-  as identical no-ops. Set `lookback_seconds` above the source's longest
-  commit delay; never `0` unless the source commits in stamp order. The
+  as identical no-ops. An empty batch after a full one (the last batch
+  held exactly `limit` rows) resumes the same way, from the keyset
+  cursor's stamp less the lookback. Set `lookback_seconds` above the
+  source's longest commit delay; never `0` unless the source commits in
+  stamp order. The
   stream's `select` must include `Id` and `SystemModstamp`; a row without
   them fails the batch before anything lands.
 - **Datetime cursors are unquoted SOQL literals**, UTC, millisecond
@@ -208,14 +217,11 @@ platform through.
   spliced into the query verbatim: write it in the DSL, never build it
   from user input or runtime values. The `select` itself carries no
   WHERE.
-- **`normalize {M, f, a}` on a stream** rewrites each row before it
-  lands (`apply(M, f, [row | a])` → `{:ok, row}` | `{:error, reason}`).
-  A row it refuses, or answers anything else for, is reported in
-  `refused` (`{:normalize_error, reason}`,
-  `{:invalid_normalize_return, answer}`) and never landed
-  half-normalised; a normaliser that raises fails the run before its
-  batch lands. `Id` and the cursor value are read from the row as
-  fetched; the `region_resolver` sees the normalised row.
+- **Rows land exactly as fetched.** There is no per-stream rewrite
+  before landing: normalise values in a mapping (`map … type:`,
+  `decode`, `digest … normalize:`), so the raw layer stays raw and
+  changing a normalisation re-runs a mapping instead of re-versioning
+  every row.
 - **Test streams against `Adapters.SalesforceBulk20.StrictTransport`**
   (`stage/2` rows, `transport: StrictTransport`), never a transport of
   your own: it answers the adapter's SOQL as an org would (cursor and
@@ -334,11 +340,16 @@ platform through.
   default stays `query`. Only set it where deleted or archived rows are
   wanted.
 - A deleted row lands as a **new version** of its source record, with the
-  source's own flag (`"IsDeleted" => "true"`) on that version. It is
-  never a hard delete and the adapter writes no tombstone: earlier
-  versions stay readable as-of, and a mapping decides what the deletion
-  means (for example `decode :record_state, from: "IsDeleted", cases:
-  %{"true" => "deleted", "false" => "live"}`).
+  source's own flag (`"IsDeleted" => "true"`) in its raw payload and the
+  standard marker `source_metadata["deleted"] = true` on that version.
+  Downstream code that asks "is this version a deletion?" reads
+  `source_metadata["deleted"]`, never a source's field name; live
+  versions carry no `"deleted"` key. An adapter reports deletions through
+  the optional `deleted?/2` callback. It is never a hard delete and the
+  adapter writes no tombstone: earlier versions stay readable as-of, and
+  a mapping decides what the deletion means (for example
+  `decode :record_state, from: "IsDeleted", cases: %{"true" => "deleted",
+  "false" => "live"}`).
 - The stream's `select` MUST include `IsDeleted`. A `query_all` stream
   whose rows carry no `IsDeleted` fails the sync visibly before anything
   lands — never land a deleted row that looks live.
@@ -367,13 +378,32 @@ platform through.
 - `digest :x_digest, from: "Path", normalize: :email | :phone | :none`
   writes the lowercase hex HMAC-SHA256 of the normalised value (`:email`:
   trim, lowercase; `:phone`: E.164, `+<digits>`, extensions dropped).
-  A nil or blank value writes nothing.
-- A phone number without a leading `+` needs
+  A nil or blank value writes nothing, and so does a phone value with no
+  digits at all (`N/A`, `TBD`, `none`, `-`): no match key, and the row
+  still maps.
+- Phone values: a leading label ending in a colon (`Tel: `, `Phone: `) is
+  dropped; the number ends at the first letter, `#`, `;` or `,`. A number
+  without a leading `+` needs
   `config :ash_discrete_business_events, :default_country_code, "1"`;
   without it the number is refused, never guessed. Set the default only
   when every national number of the source really is from that country.
-  Refusals (no country code, malformed, wrong length) fail the mapping
-  run and never echo the value. The secret is a host
+  A value whose digits cannot be read as one number is refused: no digits
+  before the first letter (`x12`, `Tel 416…` without a colon), `00`/`011`
+  dialling prefixes, characters other than ASCII digits, spaces,
+  `- . ( ) /` and one leading `+`, a `+1` number without ten national
+  digits, fewer than 7 or more than 15 digits. Refusals fail the mapping
+  run and never echo the value. Do not clean placeholders out of the raw
+  layer to dodge a refusal: placeholders already digest to nothing.
+- The phone contract vectors (secret `String.duplicate("k", 32)`):
+  - `+1 416 555 0199`, `+1 416 555 0199 ext. 12`, `+1-416-555-0199;ext=12`,
+    `Phone: +1 416 555 0199`, and with default `"1"` also `416-555-0199`,
+    `1-416-555-0199`, `416.555.0199 x12`, `Tel: 416-555-0199` →
+    `+14165550199`, digest `a65dced4a97c1b0a4cd2298d8d92952a6083e48746549b665f7c3a03702544c0`;
+  - `+44 (0)20 7946 0000`, and with default `"44"` `020 7946 0000` →
+    `+442079460000`, digest `290cd181a149eb35649a39089f65cdcb82438248a6c643ca0d1acd18158e6521`;
+  - `N/A`, `TBD`, `none`, `-` → no digest (`nil`), any default;
+  - `416-555-0199` with no default, `Tel 416-555-0199`, `x12` → refused.
+- The digest secret is a host
   `{module, function, args}` in
   `config :ash_discrete_business_events, :digest_secret` and nowhere else
   (no `secret:` option; a stored artifact carrying one fails validation —

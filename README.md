@@ -308,19 +308,24 @@ digest :phone_digest, from: "ContactPhone", normalize: :phone
 - `normalize` is required: `:email` (trim, then lowercase), `:phone`
   (E.164, below) or `:none` (unchanged).
 - `:phone` writes the number as E.164, `+<digits>`, so one number digests
-  alike however it was spelled. Extensions are dropped (the number ends at
-  the first letter, `#`, `;` or `,`: `x12`, `ext. 12`, `;ext=12`), and
+  alike however it was spelled. A value with **no digits at all** (`N/A`,
+  `TBD`, `none`, `-`) gives no digest, like a blank one: it carries no
+  number, and the row still maps. A leading label ending in a colon
+  (`Tel: `, `Phone: `) is dropped. Extensions are dropped (the number ends
+  at the first letter, `#`, `;` or `,`: `x12`, `ext. 12`, `;ext=12`), and
   `(0)` inside an international number is removed. A number written with
   a leading `+` carries its country code. A number without one needs
   `config :ash_discrete_business_events, :default_country_code, "1"`
   (read at call time; default none): its trunk prefix is dropped (a
   leading `1` before ten digits for country code 1, a leading `0`
   otherwise, none for Italy, `39`) and `+<code>` is prefixed. Without a
-  default, a national number is **refused** — never guessed. Numbers with
-  a dialling prefix (`00`, `011`), characters other than digits, spaces,
-  `-`, `.`, `(`, `)`, `/` and one leading `+`, a country code 1 number
-  without exactly ten national digits, and numbers outside 7–15 digits
-  are refused too. A refusal fails the run and never echoes the value.
+  default, a national number is **refused** — never guessed. A value
+  whose digits cannot be read as one number is refused too: no digits
+  before the first letter (`x12`, `Tel 416…` without the colon), a
+  dialling prefix (`00`, `011`), characters other than ASCII digits,
+  spaces, `-`, `.`, `(`, `)`, `/` and one leading `+`, a country code 1
+  number without exactly ten national digits, and numbers outside 7–15
+  digits. A refusal fails the run and never echoes the value.
 - A nil or blank value gives no digest: the target is not written, like
   every other operator.
 - The secret is a `{module, function, args}` the host owns, set once in
@@ -352,10 +357,11 @@ The E.164 phone vectors (`:default_country_code` as shown):
 
 | Input | Default | Normalised | Digest |
 |---|---|---|---|
-| `"+1 416 555 0199"`, `"+1 416 555 0199 ext. 12"`, `"+1-416-555-0199;ext=12"` | — | `+14165550199` | `a65dced4a97c1b0a4cd2298d8d92952a6083e48746549b665f7c3a03702544c0` |
-| `"416-555-0199"`, `"1-416-555-0199"`, `"416.555.0199 x12"` | `"1"` | `+14165550199` | `a65dced4a97c1b0a4cd2298d8d92952a6083e48746549b665f7c3a03702544c0` |
+| `"+1 416 555 0199"`, `"+1 416 555 0199 ext. 12"`, `"+1-416-555-0199;ext=12"`, `"Phone: +1 416 555 0199"` | — | `+14165550199` | `a65dced4a97c1b0a4cd2298d8d92952a6083e48746549b665f7c3a03702544c0` |
+| `"416-555-0199"`, `"1-416-555-0199"`, `"416.555.0199 x12"`, `"Tel: 416-555-0199"` | `"1"` | `+14165550199` | `a65dced4a97c1b0a4cd2298d8d92952a6083e48746549b665f7c3a03702544c0` |
 | `"+44 (0)20 7946 0000"` | — | `+442079460000` | `290cd181a149eb35649a39089f65cdcb82438248a6c643ca0d1acd18158e6521` |
 | `"020 7946 0000"` | `"44"` | `+442079460000` | `290cd181a149eb35649a39089f65cdcb82438248a6c643ca0d1acd18158e6521` |
+| `"N/A"`, `"TBD"`, `"none"`, `"-"` | any | — | none (`nil`) |
 | `"416-555-0199"` | none | refused | — |
 
 ### Rules as data
@@ -566,7 +572,9 @@ resumes from its largest `SystemModstamp` **less the stream's
 `lookback_seconds`** (default 300): a row committed after the query's
 snapshot with a stamp at or below that maximum is read by the next run,
 and the re-read overlap lands as identical no-ops. `lookback_seconds 0`
-resumes strictly after the maximum. A batch the limit
+resumes strictly after the maximum. An empty batch after a full one (the
+last batch held exactly `limit` rows) has caught up too: it resumes from
+that batch's last stamp less the lookback. A batch the limit
 cuts may have cut a tie of equal stamps, so it resumes from a keyset
 cursor — the last row's `SystemModstamp` **and** `Id`:
 
@@ -578,21 +586,6 @@ The rest of the tie, however large, comes in the next batch, and every
 row is served exactly once across the resumed batches. Persist the cursor
 map as returned; the stream's `select` must include `Id` and
 `SystemModstamp`.
-
-**Normalising rows.** `normalize {module, function, args}` on a stream
-rewrites each row before it lands (canonical datetime formats, say):
-`apply(module, function, [row | args])` returns `{:ok, row}` or
-`{:error, reason}`. A row it refuses (or answers anything else for) is
-refused and reported in the summary's `refused`, never landed
-half-normalised; a normaliser that raises fails the run before its batch
-lands.
-
-```elixir
-stream :opportunity do
-  select "SELECT Id, CloseDate, SystemModstamp FROM Opportunity"
-  normalize {MyApp.Canonical, :dates, [["CloseDate"]]}
-end
-```
 
 **A static filter.** `where` on a stream is a SOQL condition, written in
 parentheses and ANDed with the cursor condition. It is trusted source
@@ -640,11 +633,14 @@ end
 
 A row the source reports as deleted lands through `land` like any other
 observation: as a **new version of its source record**, whose raw payload
-carries the source's own flag (`"IsDeleted" => "true"`). It is never a
-hard delete — the earlier versions stay readable as-of — and the adapter
-invents no tombstone. What a deletion *means* (say, retracting what the
-record asserted) is for the mapping to decide from the flag on that
-version. Because the flag is the only signal, a `query_all` stream whose
+carries the source's own flag (`"IsDeleted" => "true"`) and whose
+`source_metadata["deleted"]` is `true` — the one deletion marker to read
+downstream, whatever the source calls its flag (an adapter reports it
+through the optional `deleted?/2` callback; live versions carry no
+`"deleted"` key). It is never a hard delete — the earlier versions stay
+readable as-of — and the adapter invents no tombstone. What a deletion
+*means* (say, retracting what the record asserted) is for the mapping to
+decide. Because the flag is the only signal, a `query_all` stream whose
 `select` omits `IsDeleted` is refused at its first sync rather than
 landing deleted rows that look live.
 
@@ -665,7 +661,7 @@ landing deleted rows that look live.
 
 summary.landed   # NEW periods (identical re-observations are no-ops)
 summary.cursor   # the water mark to persist on the sync-run record
-summary.refused  # rows a normaliser or region_resolver refused ([] without them)
+summary.refused  # rows the region_resolver refused ([] without one)
 
 # the versions THIS run landed, for the next step (map, project, notify):
 AshDiscreteBusinessEvents.Adapters.Sync.landed_versions(
@@ -844,6 +840,13 @@ are `[fetched_at, next observation)` and backdated landings are
 refused). A table partitioned before DEFAULT carried it gets it with
 `Retention.Migration.default_exclusion/1`.
 
+The conversion takes `LOCK TABLE … IN ACCESS EXCLUSIVE MODE` on the plain
+table before it reads a row, so a landing during the migration waits for
+it instead of writing into the table about to be dropped. Keep the
+migration in Ecto's DDL transaction (no `@disable_ddl_transaction`):
+outside a transaction Postgres refuses the lock and the conversion stops
+before it copies anything.
+
 Keep months ahead of the clock with a function the host schedules (an
 Oban cron worker, say):
 
@@ -857,6 +860,9 @@ AshDiscreteBusinessEvents.Retention.ensure_partitions!(MyApp.Repo, "source_recor
 It is idempotent and runs in one transaction. A month whose rows already
 landed in DEFAULT (the schedule lapsed) is still created: its rows move
 out of DEFAULT into it. `Retention.ensure_partition!/2,3` does one month.
+Both take a transaction-level advisory lock keyed on the table
+(`pg_advisory_xact_lock`), so two nodes running the schedule at once
+serialize instead of racing to create the same month.
 
 **Drop-partition purge** — an explicit, audited operator action:
 

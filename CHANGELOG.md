@@ -22,13 +22,19 @@ listed under **Changed** with what a dependent has to do.
   committed after the query's snapshot with a stamp at or below that
   maximum lands on the next run. The re-read overlap lands as identical
   no-ops. The cursor never moves back past a plain cursor the batch
-  started from; batches cut by `limit:` still resume by keyset.
+  started from; batches cut by `limit:` still resume by keyset. An empty
+  batch that follows a full one (the last batch held exactly `limit`
+  rows) resumes from that keyset cursor's stamp less the lookback,
+  rather than keeping the keyset cursor.
 - **Phone digests are E.164.** `digest … normalize: :phone` writes
   `+<digits>`: the same number digests alike however it is spelled,
-  extensions are dropped, and `(0)` inside an international number is
-  removed. A number without a leading `+` takes its country code from the
-  new `config :ash_discrete_business_events, :default_country_code`
-  (default none); without one it is refused, never guessed.
+  a leading `Tel:`/`Phone:` label and extensions are dropped, and `(0)`
+  inside an international number is removed. A number without a leading
+  `+` takes its country code from the new
+  `config :ash_discrete_business_events, :default_country_code` (default
+  none); without one it is refused, never guessed. A value with no digits
+  at all (`N/A`, `TBD`, `none`, `-`) still gives no digest and the row
+  still maps.
 - `Retention.ensure_partition!/2` can create a month whose rows already
   sit in the DEFAULT partition (it moves them, in one transaction), and no
   longer swallows errors.
@@ -39,10 +45,12 @@ listed under **Changed** with what a dependent has to do.
   to the caller's sync-run record), stamps it on every landed version as
   `source_metadata["sync_run"]` and returns it in the summary.
   `Adapters.Sync.landed_versions/2` selects every version a run landed.
-- `normalize {M, f, a}` on a stream: each row is rewritten before it
-  lands; a row the normaliser refuses is reported in `refused`
-  (`{:normalize_error, reason}` / `{:invalid_normalize_return, answer}`),
-  never landed half-normalised.
+- A standard deletion marker: a version whose row the source reports as
+  deleted (a `query_all` stream's row with `IsDeleted` `"true"`) carries
+  `source_metadata["deleted"] = true`, so downstream code reads one
+  marker instead of each source's field. Adapters report deletions
+  through the new optional `Adapters.Adapter.deleted?/2` callback
+  (`SalesforceBulk20.deleted?/2` reads `IsDeleted`).
 - `lookback_seconds` on a stream (see Fixed).
 - `Adapters.SalesforceBulk20.StrictTransport`: the strict Bulk 2.0
   fixture transport, now public, for hosts and connector packages to test
@@ -61,26 +69,39 @@ listed under **Changed** with what a dependent has to do.
   without a hand-copied column list. The DEFAULT partition now carries
   the identity exclusion every month partition carries
   (`Retention.Migration.default_exclusion/1` adds it to an existing
-  table).
+  table). The conversion locks the plain table `ACCESS EXCLUSIVE` before
+  it reads a row, so no landing during the migration is lost (keep the
+  migration in its DDL transaction). `ensure_partitions!/3` and
+  `ensure_partition!/2,3` take a transaction-level advisory lock keyed on
+  the table, so cron runs on several nodes serialize.
 
 ### Changed — what dependents must know
 
 - **Phone digests change for these inputs** (email and `:none` digests
   are unchanged, and so is a number already written as `+<country code>`
   with only spaces, `-`, `.`, `(`, `)`, `/` between the digits, such as
-  `+1 (555) 010-0199`):
+  `+1 (555) 010-0199`; a value with no digits at all still gives no
+  digest):
   - a number without a leading `+` (`416-555-0199`, `1-416-555-0199`,
     an integer) used to digest its bare digits; it now digests as
     `+<default_country_code><national number>`, or is **refused** when no
-    `:default_country_code` is configured;
-  - extension digits (`x12`, `ext. 12`, `#12`, `;ext=12`, `,12`) are no
-    longer appended;
+    `:default_country_code` is configured. The trunk prefix is dropped
+    first: a leading `1` before ten digits for country code 1, nothing
+    for `39`, one leading `0` otherwise;
+  - a leading label of letters, spaces and `.` ending in `:` (`Tel: `,
+    `Phone: `, `Tel.: `) is dropped; the rest is read as above;
+  - extension digits (`x12`, `ext. 12`, `#12`, `;ext=12`, `,12`: the
+    number ends at the first letter, `#`, `;` or `,`) are no longer
+    appended;
   - `(0)` inside an international number (`+44 (0)20 7946 0000`) is
     removed;
-  - a `+` that is not the first character, letters before the number, a
-    `00`/`011` dialling prefix, a country code 1 number without exactly
-    ten national digits, and numbers outside 7–15 digits are refused
-    (they used to digest their digits).
+  - values whose digits cannot be read as one number are refused (they
+    used to digest their digits): no digits before the first letter
+    (`x12`, `Tel 416-555-0199` without a colon), a `+` that is not the
+    first character, characters other than ASCII digits, spaces, `-`,
+    `.`, `(`, `)`, `/`, a `00`/`011` dialling prefix on a national
+    number, a country code 1 number without exactly ten national digits,
+    and numbers outside 7–15 digits.
 
   Stored phone digests of those inputs no longer match new ones: plan a
   re-digest (re-run the mapping over history with
