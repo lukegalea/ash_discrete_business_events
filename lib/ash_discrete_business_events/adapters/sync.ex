@@ -37,7 +37,7 @@ defmodule AshDiscreteBusinessEvents.Adapters.Sync do
     * `:region`, `:residency_tag` — the admission target (default the
       source's region; tag defaults to the region's name). `:region`
       must be one of the stream's allowed regions
-      (`Dsl.Source.allowed_regions/2`). A stream with a
+      (`Dsl.Source.allowed_regions/1`). A stream with a
       `region_resolver` (its own or its source's) takes neither: each
       record's region is its own.
     * `:lineage_job` — a `Lineage.job/2` descriptor; `nil` (tests) skips
@@ -203,7 +203,7 @@ defmodule AshDiscreteBusinessEvents.Adapters.Sync do
     cursor = Keyword.get(opts, :cursor)
     max_batches = Keyword.get(opts, :max_batches, @default_max_batches)
     resolver = Source.region_resolver(source, stream)
-    allowed_regions = Source.allowed_regions(source, stream)
+    allowed_regions = Source.allowed_regions(source)
     check_run_wide_region!(stream, resolver, allowed_regions, opts)
     sync_run = sync_run!(opts)
     region = Keyword.get(opts, :region, source.region)

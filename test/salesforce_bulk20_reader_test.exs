@@ -601,16 +601,9 @@ defmodule AshDiscreteBusinessEvents.SalesforceBulk20ReaderTest do
       assert {:ok, %{landed: 1}} = sync(:salesforce, :reader_account, region: :us)
     end
 
-    test "allowed_regions/1 still answers for the source (deprecated)" do
-      deprecated = :allowed_regions
-
-      assert apply(Source, deprecated, [Info.source(Host.Reader, :salesforce_regional)]) == [
-               :us,
-               :ca
-             ]
-
-      assert apply(Source, deprecated, [Info.source(Host.Reader, :salesforce)]) == [:us]
-      assert List.keymember?(Source.__info__(:deprecated), {:allowed_regions, 1}, 0)
+    test "allowed_regions/1 answers the source's region plus its regions" do
+      assert Source.allowed_regions(Info.source(Host.Reader, :salesforce_regional)) == [:us, :ca]
+      assert Source.allowed_regions(Info.source(Host.Reader, :salesforce)) == [:us]
     end
 
     test "without a resolver, every row lands in the source's region (today's behaviour)" do
@@ -656,8 +649,7 @@ defmodule AshDiscreteBusinessEvents.SalesforceBulk20ReaderTest do
       assert Source.region_resolver(source, contact) == nil
 
       # Admission is the source's list, whichever stream asks.
-      assert Source.allowed_regions(source, account) == [:us, :ca]
-      assert Source.allowed_regions(source, contact) == [:us, :ca]
+      assert Source.allowed_regions(source) == [:us, :ca]
     end
 
     test "decides its rows' regions and refuses, and reports, the rest" do
@@ -719,8 +711,7 @@ defmodule AshDiscreteBusinessEvents.SalesforceBulk20ReaderTest do
 
     test "wins over the source's resolver; its answers are admitted against the source's regions" do
       source = Info.source(Host.Reader, :salesforce_regional)
-      override = Info.stream_of(source, :reader_regional_override)
-      assert Source.allowed_regions(source, override) == [:us, :ca]
+      assert Source.allowed_regions(source) == [:us, :ca]
 
       prefix = id_prefix()
 
@@ -774,7 +765,7 @@ defmodule AshDiscreteBusinessEvents.SalesforceBulk20ReaderTest do
       end
 
       source = Info.source(Host.SourceRegionsStreamResolver, :salesforce)
-      assert Source.allowed_regions(source, Info.stream_of(source, :account)) == [:us, :ca]
+      assert Source.allowed_regions(source) == [:us, :ca]
       assert Source.region_resolver(source, Info.stream_of(source, :contact)) == nil
     end
   end

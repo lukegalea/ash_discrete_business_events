@@ -50,8 +50,7 @@ listed under **Changed** with what a dependent has to do.
   is admitted against the source's `region` and `regions`. A
   source-level resolver works as before; the source's `regions` fail
   compilation only when no resolver, the source's or any stream's, can
-  use them. `Dsl.Source.region_resolver/2` and
-  `Dsl.Source.allowed_regions/2` answer for one stream.
+  use them. `Dsl.Source.region_resolver/2` answers for one stream.
 - **`initial_window` on a stream**: a condition (for Bulk 2.0 SOQL, such
   as `"CreatedDate = LAST_N_DAYS:730"`) ANDed into the query only during
   the first sync, while the stream has no cursor position, across that
@@ -122,10 +121,7 @@ listed under **Changed** with what a dependent has to do.
 
 ### Changed — what dependents must know
 
-- `Dsl.Source.allowed_regions/1` is deprecated in favour of
-  `Dsl.Source.allowed_regions/2` (source and stream); it still returns
-  the source's `region` plus `regions`. `Sync.run/1`'s refusal of a
-  run-wide `:region`/`:residency_tag` now names the stream whose
+- `Sync.run/1`'s refusal of a run-wide `:region`/`:residency_tag` now names the stream whose
   resolver applies, not the source, and a run-wide `:region` outside the
   stream's allowed regions is now refused (`ArgumentError`) instead of
   landing rows in a region the source does not declare.
