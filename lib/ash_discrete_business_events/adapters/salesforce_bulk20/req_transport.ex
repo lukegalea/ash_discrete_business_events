@@ -4,31 +4,43 @@
 
 defmodule AshDiscreteBusinessEvents.Adapters.SalesforceBulk20.ReqTransport do
   @moduledoc """
-  The live Bulk 2.0 wiring over `Req`: create job → poll → download.
+  The live Bulk 2.0 wiring over `Req`: create the query job, poll its
+  state, download its results.
 
   **Not yet exercised against a live org** — CI runs the adapter against
-  the fixture-corpus transport (§8: production Salesforce connects only
-  after the fixture path is boring). This module exists so the seam is
-  real: the endpoints, the versioned path, the CSV results parsing. The
-  known simplification: results CSV parsing here handles plain,
-  unquoted-comma CSV (Salesforce quotes only when a field contains the
-  delimiter; the corpus generator keeps names comma-free). When a live
-  org needs full RFC 4180, that lands here.
+  fixture transports and this module against a scripted `Req` adapter
+  (§8: production Salesforce connects only after the fixture path is
+  boring).
 
-  Each callback is one API call — the adapter accounts them against the
-  source's `rate_budget`.
+    * `create_query_job/3` — `POST /jobs/query` with the operation
+      (`query`, or `queryAll` for `operation: :query_all`) and the SOQL.
+    * `job_state/3` — `GET /jobs/query/<id>`: `JobComplete` is done,
+      `UploadComplete` and `InProgress` are not yet, `Aborted` and
+      `Failed` are a failed job.
+    * `download_results/3` — `GET /jobs/query/<id>/results`, following
+      the `Sforce-Locator` header page by page until it reads `null`
+      (`max_records:` sets `maxRecords` per page). Every page is an RFC
+      4180 CSV result set with its own header row, parsed by
+      `AshDiscreteBusinessEvents.Adapters.SalesforceBulk20.CSV`; a result
+      of more than one page reports `pk_chunked?: true` (the adapter
+      accounts the extra downloads).
+
+  `opts[:req_opts]` is merged into every request (timeouts, a test
+  adapter). Each callback's requests are accounted by the adapter
+  against the source's `rate_budget`.
   """
 
   @behaviour AshDiscreteBusinessEvents.Adapters.SalesforceBulk20.Transport
+
+  alias AshDiscreteBusinessEvents.Adapters.SalesforceBulk20.CSV
 
   @api_version "v62.0"
   @default_timeout 30_000
 
   @impl true
   def create_query_job(%{instance_url: url, token: token}, soql, opts) do
-    case req(:post, "#{url}/services/data/#{@api_version}/jobs/query", token,
-           json: %{operation: operation(opts), query: soql},
-           opts: opts
+    case request(:post, jobs_url(url), token, opts,
+           json: %{operation: operation(opts), query: soql}
          ) do
       {:ok, %{status: 200, body: %{"id" => id}}} -> {:ok, id}
       {:ok, %{status: status, body: body}} -> {:error, {:job_create_failed, status, body}}
@@ -47,7 +59,7 @@ defmodule AshDiscreteBusinessEvents.Adapters.SalesforceBulk20.ReqTransport do
 
   @impl true
   def job_state(%{instance_url: url, token: token}, job_id, opts) do
-    case req(:get, "#{url}/services/data/#{@api_version}/jobs/query/#{job_id}", token, opts: opts) do
+    case request(:get, "#{jobs_url(url)}/#{job_id}", token, opts, []) do
       {:ok, %{status: 200, body: %{"state" => state}}} -> decode_state(state)
       {:ok, %{status: status, body: body}} -> {:error, {:job_state_failed, status, body}}
       {:error, reason} -> {:error, reason}
@@ -56,114 +68,67 @@ defmodule AshDiscreteBusinessEvents.Adapters.SalesforceBulk20.ReqTransport do
 
   @impl true
   def download_results(%{instance_url: url, token: token}, job_id, opts) do
-    with {:ok, %{status: 200, body: body}} <-
-           req(:get, "#{url}/services/data/#{@api_version}/jobs/query/#{job_id}/results", token,
-             opts: opts
-           ),
-         result_urls = result_urls(body, url, opts),
-         {:ok, rows} <- fetch_all(result_urls, token, opts) do
-      {:ok, %{records: rows, pk_chunked?: pk_chunked?(body)}}
-    end
+    download_pages("#{jobs_url(url)}/#{job_id}/results", token, opts, nil, [])
   end
 
-  # Single-chunk jobs return a bare SObject array; PK-chunked jobs return
-  # a list of locator URLs.
-  defp result_urls(body, url, opts) when is_list(body) and body != [] do
-    Enum.map(body, fn %{"url" => suffix} ->
-      "#{url}#{suffix}#{locator_opts(suffix, opts)}"
-    end)
-  end
+  defp download_pages(results_url, token, opts, locator, pages) do
+    params =
+      Enum.reject(
+        [locator: locator, maxRecords: Keyword.get(opts, :max_records)],
+        fn {_key, value} -> is_nil(value) end
+      )
 
-  defp result_urls(_body, url, opts) do
-    ["#{url}/services/data/#{@api_version}/jobs/query/results#{locator_opts("", opts)}"]
-  end
-
-  defp pk_chunked?(body) when is_list(body), do: true
-  defp pk_chunked?(_), do: false
-
-  defp fetch_all(urls, token, opts) do
-    rows =
-      Enum.flat_map(urls, fn url ->
-        case req(:get, url, token, opts: opts) do
-          {:ok, %{status: 200, body: csv}} ->
-            parse_csv(csv)
-
-          {:ok, %{status: status, body: body}} ->
-            throw({:error, {:download_failed, status, body}})
-
-          {:error, reason} ->
-            throw({:error, reason})
+    # The body stays raw: Req would decode text/csv itself when the host
+    # happens to have a CSV library loaded.
+    case request(:get, results_url, token, opts,
+           params: params,
+           headers: [accept: "text/csv"],
+           decode_body: false
+         ) do
+      {:ok, %{status: 200, body: csv} = response} when is_binary(csv) ->
+        case CSV.parse(csv) do
+          {:ok, rows} -> next_page(results_url, token, opts, response, [rows | pages])
+          {:error, reason} -> {:error, {:malformed_results, reason}}
         end
-      end)
 
-    {:ok, rows}
-  catch
-    {:error, _} = error -> error
-  end
+      {:ok, %{status: status, body: body}} ->
+        {:error, {:download_failed, status, body}}
 
-  defp locator_opts(_suffix, opts) do
-    case Keyword.get(opts, :max_records) do
-      nil -> ""
-      n -> "?maxRecords=#{n}"
+      {:error, reason} ->
+        {:error, reason}
     end
   end
 
-  defp decode_state("UploadComplete"), do: {:ok, :completed}
+  defp next_page(results_url, token, opts, response, pages) do
+    case Req.Response.get_header(response, "sforce-locator") do
+      [locator | _] when locator not in ["", "null"] ->
+        download_pages(results_url, token, opts, locator, pages)
+
+      _last_page ->
+        records = pages |> Enum.reverse() |> Enum.concat()
+        {:ok, %{records: records, pk_chunked?: length(pages) > 1}}
+    end
+  end
+
+  defp jobs_url(url), do: "#{url}/services/data/#{@api_version}/jobs/query"
+
   defp decode_state("JobComplete"), do: {:ok, :completed}
-  defp decode_state("Open"), do: {:ok, :in_progress}
-  defp decode_state("Processing"), do: {:ok, :in_progress}
+  defp decode_state("UploadComplete"), do: {:ok, :in_progress}
+  defp decode_state("InProgress"), do: {:ok, :in_progress}
   defp decode_state("Aborted"), do: {:error, :job_failed}
   defp decode_state("Failed"), do: {:error, :job_failed}
+  defp decode_state(other), do: {:error, {:unknown_job_state, other}}
 
-  defp req(method, url, token, opts) do
-    request_opts =
-      Keyword.get(opts, :req_opts, [])
-      |> Keyword.put_new(:receive_timeout, @default_timeout)
-      |> Keyword.put(:retry, false)
-
-    Req.request(method,
+  defp request(method, url, token, opts, request_opts) do
+    [
+      method: method,
       url: url,
-      headers: [
-        {"authorization", "Bearer #{token}"},
-        {"content-type", "application/json"}
-      ],
-      opts: request_opts
-    )
-  end
-
-  # Minimal CSV: header row + one line per record, comma-delimited,
-  # double-quote escaping only (a quoted field never contains a newline
-  # in Bulk 2.0 result sets for the fields this package targets).
-  defp parse_csv(csv) when is_binary(csv) do
-    lines =
-      csv
-      |> String.split(["\r\n", "\n"], trim: true)
-      |> Enum.reject(&(&1 == ""))
-
-    case lines do
-      [] ->
-        {:ok, []}
-
-      [header | data_lines] ->
-        keys = split_line(header)
-
-        {:ok,
-         Enum.map(data_lines, fn line ->
-           line |> split_line() |> Enum.zip(keys) |> Map.new()
-         end)}
-    end
-  end
-
-  defp parse_csv(other), do: {:error, {:unexpected_results_body, other}}
-
-  defp split_line(line) do
-    line
-    |> String.split(",", trim: false)
-    |> Enum.map(fn field ->
-      field
-      |> String.trim_leading("\"")
-      |> String.trim_trailing("\"")
-      |> String.replace("\"\"", "\"")
-    end)
+      auth: {:bearer, token},
+      receive_timeout: @default_timeout,
+      retry: false
+    ]
+    |> Keyword.merge(request_opts)
+    |> Keyword.merge(Keyword.get(opts, :req_opts, []))
+    |> Req.request()
   end
 end

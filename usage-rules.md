@@ -150,11 +150,59 @@ platform through.
   or the host does not compile; one `auth` edge per source.
 - Run syncs through `Adapters.Sync.run/1` with the cursor read from your
   sync-run record, and persist the returned `cursor`. Budget exhaustion
-  returns `{:error, %Adapters.BudgetExhausted{landed:, cursor:}}` — the
-  job fails visibly and the feed pauses at that cursor.
+  returns `{:error, %Adapters.BudgetExhausted{landed:, cursor:, refused:}}`
+  — the job fails visibly and the feed pauses at that cursor.
+- Persist the cursor map exactly as returned; never rebuild it from one
+  field. It may carry `Id` as well as `SystemModstamp` (see below).
 - Tokens come from the configured `Adapters.AuthProvider`; a connection
-  id is never an action argument. CI runs adapters against the fixture
-  transport, never a live org.
+  id is never an action argument. CI runs adapters against fixture
+  transports, never a live org.
+
+## Reading Salesforce Bulk 2.0
+
+- **Result CSV** is parsed by `Adapters.SalesforceBulk20.CSV` (RFC 4180:
+  quoted fields hold commas, doubled quotes and CRLF/LF line breaks; it
+  parses incrementally, so a chunk boundary may fall anywhere). A
+  transport of your own parses with it too — never split on commas or
+  lines. Malformed CSV fails the batch.
+- **The cursor never cuts a tie.** The query orders by
+  `SystemModstamp, Id`. A batch cut by `limit:` resumes with a keyset
+  cursor `%{"SystemModstamp" => t, "Id" => last_id}`, which queries
+  `SystemModstamp > t OR (SystemModstamp = t AND Id > last_id)`, so the
+  rest of a tie, however large, comes in the next batch. A batch that is
+  not cut landed everything up to its largest stamp, so it resumes
+  strictly after that stamp alone. Every row lands exactly once across
+  resumed runs. The stream's `select` must include `Id` and
+  `SystemModstamp`; a row without them fails the batch before anything
+  lands.
+- **Datetime cursors are unquoted SOQL literals**, UTC, millisecond
+  precision (`SystemModstamp > 2026-01-04T11:31:15.000Z`) — SOQL refuses
+  a quoted datetime. A cursor value that is not a datetime is written as
+  a quoted, escaped string.
+- **`where` on a stream** is a static SOQL condition, combined as
+  `WHERE (<where>) AND (<cursor condition>)`. It is TRUSTED SOURCE CODE,
+  spliced into the query verbatim: write it in the DSL, never build it
+  from user input or runtime values. The `select` itself carries no
+  WHERE.
+
+## Region per record
+
+- A source is one region (`region`) unless it declares a
+  `region_resolver {Module, :function, args}`: `Sync` then calls
+  `apply(Module, :function, [raw_row | args])` for every row before its
+  batch lands. `{:ok, region}` must name `region` or one of the source's
+  `regions`; the row lands there, tagged with that region's name.
+- A row whose resolver returns `{:error, reason}` or anything else, or
+  names a region the source does not allow, is **refused**: it lands
+  nowhere (never under a default) and is reported in the summary's
+  `refused` (`%{external_id:, reason:}`). The cursor moves past it, so
+  act on `refused`: fix the data or the resolver, then resync from an
+  earlier cursor. A resolver that raises fails the run before its batch
+  lands.
+- The resolver is code, not data: the function lives in your
+  application. With a resolver, `Sync.run/1` refuses `:region` and
+  `:residency_tag`; `regions` without a resolver is a compile error.
+  Without a resolver nothing changes: every row lands in `region`.
 
 ## Working with projections (BIZEV-8)
 
@@ -292,7 +340,8 @@ platform through.
   digest. Same contract as `ash_mdm`, so digests compare equal across the
   two (test vectors are in `test/digest_test.exs`).
 - `region` is required on every source (§6). A source without a region
-  has no honest place to land.
+  has no honest place to land. Further `regions` need a
+  `region_resolver`.
 
 ## Status
 

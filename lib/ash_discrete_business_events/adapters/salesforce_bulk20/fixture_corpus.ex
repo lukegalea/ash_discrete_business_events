@@ -50,6 +50,7 @@ defmodule AshDiscreteBusinessEvents.Adapters.SalesforceBulk20.FixtureCorpus do
   corpus run; `import/1` drives it.
   """
 
+  alias AshDiscreteBusinessEvents.Adapters.SalesforceBulk20.CSV
   alias AshDiscreteBusinessEvents.Adapters.Sync
   alias AshDiscreteBusinessEvents.Info
   alias AshDiscreteBusinessEvents.Ledger.Corrections
@@ -61,6 +62,7 @@ defmodule AshDiscreteBusinessEvents.Adapters.SalesforceBulk20.FixtureCorpus do
   alias AshDiscreteBusinessEvents.Adapters.SalesforceBulk20.FixtureCorpus.Auth
 
   @corpus_dir "priv/fixtures/salesforce"
+  @read_chunk_bytes 65_536
 
   # ── the corpus itself ─────────────────────────────────────────────────
 
@@ -78,12 +80,19 @@ defmodule AshDiscreteBusinessEvents.Adapters.SalesforceBulk20.FixtureCorpus do
     |> Jason.decode!()
   end
 
-  @doc "Parses one corpus run's CSV into Bulk 2.0-shaped row maps."
+  @doc """
+  Parses one corpus run's CSV into Bulk 2.0-shaped row maps, reading the
+  file in chunks through the package's RFC 4180 parser
+  (`AshDiscreteBusinessEvents.Adapters.SalesforceBulk20.CSV`), exactly as
+  a downloaded result set is parsed. Raises on a malformed file.
+  """
   def read_run(file) do
-    dir()
-    |> Path.join(file)
-    |> File.read!()
-    |> parse_csv()
+    path = Path.join(dir(), file)
+
+    case path |> File.stream!(@read_chunk_bytes) |> CSV.parse_chunks() do
+      {:ok, rows} -> rows
+      {:error, reason} -> raise "corpus file #{file} is not valid CSV: #{inspect(reason)}"
+    end
   end
 
   # ── the import ────────────────────────────────────────────────────────
@@ -282,19 +291,6 @@ defmodule AshDiscreteBusinessEvents.Adapters.SalesforceBulk20.FixtureCorpus do
       process_ref: Map.get(canonical, :process_ref),
       data: canonical.data
     })
-  end
-
-  # Minimal CSV (same simplification as the Req transport): plain
-  # comma-delimited rows, no embedded newlines.
-  defp parse_csv(csv) do
-    [header | data] =
-      csv |> String.split(["\r\n", "\n"], trim: true) |> Enum.reject(&(&1 == ""))
-
-    keys = String.split(header, ",")
-
-    Enum.map(data, fn line ->
-      Enum.zip(keys, String.split(line, ",")) |> Map.new()
-    end)
   end
 
   defmodule Auth do
