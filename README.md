@@ -611,7 +611,9 @@ second environment syncing the same org, lands a different set).
 instead. It is ANDed in (after `where`) only while the stream has no
 cursor position, for every batch of that first sync, across runs, until a
 batch catches up; the cursor carries `"initial_window" => true` until then.
-From there on, syncs are incremental from the cursor and unwindowed, so a
+The batch that catches up always returns a position, even when the window
+matched nothing (then the query's start, less `lookback_seconds`). From
+there on, syncs are incremental from the cursor and unwindowed, so a
 record the window left out lands as soon as it is edited.
 
 ```elixir
@@ -624,12 +626,18 @@ end
 ```
 
 A `nil` cursor (a deliberate full re-sync) is a first sync again, so it
-is windowed too. Like `where`, the window is trusted source code.
+is windowed too: it does not see records outside the window, and a record
+that had already landed and was deleted since keeps its last landed
+version. For a repair re-sync that must see every record, pass
+`initial_window: false` to `Sync.run/1`. Like `where`, the window is
+trusted source code. The adapter must support it
+(`supports_initial_window?/0`; `SalesforceBulk20` does), or the host does
+not compile.
 
 **A region per record.** A stream lands in its source's one `region`
 unless a `region_resolver` applies: a `{module, function, args}` in the
 host called with each raw row, returning `{:ok, region}` for `region` or
-one of the allowed `regions`, or `{:error, reason}`. Declare it on the
+one of the source's `regions`, or `{:error, reason}`. Declare it on the
 source for every stream:
 
 ```elixir
@@ -650,10 +658,10 @@ other streams land in `region`:
 source :salesforce do
   adapter AshDiscreteBusinessEvents.Adapters.SalesforceBulk20
   region :us
+  regions [:ca]
 
   stream :account do
     select "SELECT Id, Name, BillingCountry, SystemModstamp FROM Account"
-    regions [:ca]
     region_resolver {MyApp.Residency, :region_of, []}
   end
 
@@ -663,13 +671,16 @@ source :salesforce do
 end
 ```
 
-A stream's `region_resolver` and `regions` each win over the source's;
-what a stream does not declare comes from the source. Each admitted row
-lands in its own region, tagged with that region's name. A row whose
-resolver errors, or names a region the stream does not allow, is refused:
-it lands nowhere, never under a default, and the sync summary reports it
-in `refused` (`%{external_id:, reason:}`). `regions` that no resolver can
-use are a compile error.
+A stream's `region_resolver` wins over the source's. `regions` are the
+source's alone: a stream's resolver narrows its own answers, and every
+answer is admitted against the source's `region` and `regions`. Each
+admitted row lands in its own region, tagged with that region's name. A
+row whose resolver errors, or names a region the source does not allow,
+is refused: it lands nowhere, never under a default, and the sync summary
+reports it in `refused` (`%{external_id:, reason:}`). `regions` that no
+resolver can use are a compile error. A run-wide `region:` passed to
+`Sync.run/1` is refused on a stream with a resolver, and must otherwise
+be one of the allowed regions.
 
 **Deleted and archived rows.** A plain `query` returns neither deleted
 rows nor archived activity records. Declare the stream `query_all true`
@@ -707,15 +718,16 @@ is empty is a plain deletion. The raw payload is untouched.
 
 A merged-away row whose `MasterRecordId` is not selected lands as a plain
 deletion. Whether an object can merge is the host's call, so declare it:
-a stream with `merges true` must be `query_all true` and select
-`MasterRecordId`, or the host does not compile (adapters check their own
-field through the optional `stream_problems/1` callback). A stream
-without `merges` is not checked.
+`merges true` implies `query_all` (a merged-away row is a deleted row),
+the `select` must name `MasterRecordId`, exactly so cased, or the host does
+not compile (adapters check their own field through the optional
+`stream_problems/1` callback), and a batch whose rows lack the
+`MasterRecordId` key is refused before anything lands. A stream without
+`merges` is not checked.
 
 ```elixir
 stream :account do
   select "SELECT Id, Name, IsDeleted, MasterRecordId, SystemModstamp FROM Account"
-  query_all true
   merges true
 end
 ```

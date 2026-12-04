@@ -41,30 +41,42 @@ listed under **Changed** with what a dependent has to do.
 
 ### Added
 
-- **A region resolver per stream.** `region_resolver` and `regions` may
-  be declared on a stream as well as on its source; the stream's setting
-  wins, and a stream that declares neither inherits the source's. One
-  object can decide its records' regions without being split into a
-  second source (whose name would leak into every downstream identity).
-  A source-level resolver works as before. `regions` that no resolver
-  can use, the source's or a stream's, fail compilation.
-  `Dsl.Source.region_resolver/2` and `Dsl.Source.allowed_regions/2`
-  answer for one stream.
+- **A region resolver per stream.** `region_resolver` may be declared on
+  a stream as well as on its source; the stream's wins, and a stream that
+  declares none inherits the source's. One object can decide its
+  records' regions without being split into a second source (whose name
+  would leak into every downstream identity). `regions` stay on the
+  source: a stream's resolver narrows its own answers, and every answer
+  is admitted against the source's `region` and `regions`. A
+  source-level resolver works as before; the source's `regions` fail
+  compilation only when no resolver, the source's or any stream's, can
+  use them. `Dsl.Source.region_resolver/2` and
+  `Dsl.Source.allowed_regions/2` answer for one stream.
 - **`initial_window` on a stream**: a condition (for Bulk 2.0 SOQL, such
   as `"CreatedDate = LAST_N_DAYS:730"`) ANDed into the query only during
   the first sync, while the stream has no cursor position, across that
   backfill's cut batches and runs (its cursor carries
-  `"initial_window" => true` until a batch catches up). Later syncs are
-  incremental from the cursor and unwindowed, so a record outside the
-  window lands when it is next edited. The `where` docs now say why a
-  clock-relative `where` is not deterministic.
+  `"initial_window" => true` until a batch catches up). The batch that
+  catches up always returns a position: when the window matched nothing,
+  the query's start less `lookback_seconds`. Later syncs are incremental
+  from the cursor and unwindowed, so a record outside the window lands
+  when it is next edited. A re-sync from a `nil` cursor is windowed
+  again and does not see deletions of records outside the window that
+  had already landed; `Adapters.Sync.run/1` takes `initial_window: false`
+  for a repair re-sync that must see them. The adapter must support the
+  window (the new optional `Adapters.Adapter.supports_initial_window?/0`
+  callback; `SalesforceBulk20` does), or the host does not compile. The
+  `where` docs now say why a clock-relative `where` is not
+  deterministic.
 - **`merges true` on a stream** declares that its records can merge at
-  the source. The host then does not compile unless the stream is
-  `query_all true`, its adapter exports `merged_into/2`, and the
-  adapter's new optional `Adapters.Adapter.stream_problems/1` callback
-  finds nothing (`SalesforceBulk20`: the `select` names
-  `MasterRecordId`; without it a merge lands as a plain deletion). Streams
-  without the flag are unchecked and unchanged.
+  the source. It implies `query_all` (the job runs as `queryAll`). The
+  host does not compile unless its adapter exports `merged_into/2` and
+  the adapter's new optional `Adapters.Adapter.stream_problems/1`
+  callback finds nothing (`SalesforceBulk20`: the `select` names
+  `MasterRecordId`, exactly so cased; without it a merge lands as a
+  plain deletion), and `SalesforceBulk20` refuses a batch whose rows lack
+  the `MasterRecordId` key before anything lands. Streams without the
+  flag are unchecked and unchanged.
 - `Adapters.Sync.run/1` takes `sync_run:` (a string or integer reference
   to the caller's sync-run record), stamps it on every landed version as
   `source_metadata["sync_run"]` and returns it in the summary.
@@ -110,11 +122,13 @@ listed under **Changed** with what a dependent has to do.
 
 ### Changed — what dependents must know
 
-- `Dsl.Source.allowed_regions/1` is replaced by
-  `Dsl.Source.allowed_regions/2` (source and stream): a stream's
-  `regions` can now differ from its source's. Call it with the stream.
-  `Sync.run/1`'s refusal of a run-wide `:region`/`:residency_tag` now
-  names the stream whose resolver applies, not the source.
+- `Dsl.Source.allowed_regions/1` is deprecated in favour of
+  `Dsl.Source.allowed_regions/2` (source and stream); it still returns
+  the source's `region` plus `regions`. `Sync.run/1`'s refusal of a
+  run-wide `:region`/`:residency_tag` now names the stream whose
+  resolver applies, not the source, and a run-wide `:region` outside the
+  stream's allowed regions is now refused (`ArgumentError`) instead of
+  landing rows in a region the source does not declare.
 - **Phone digests change for these inputs** (email and `:none` digests
   are unchanged, and so is a number already written as `+<country code>`
   with only spaces, `-`, `.`, `(`, `)`, `/` between the digits, such as
