@@ -86,7 +86,10 @@ defmodule AshDiscreteBusinessEvents.SalesforceBulk20ReqTransportTest do
       @stream,
       @conn,
       %{"SystemModstamp" => "2026-02-28T00:00:00.000+0000"},
-      Keyword.merge([transport: ReqTransport, req_opts: [adapter: org(states)]], opts)
+      Keyword.merge(
+        [transport: ReqTransport, req_opts: [adapter: org(states)], sleep: fn _ms -> :ok end],
+        opts
+      )
     )
   end
 
@@ -107,11 +110,13 @@ defmodule AshDiscreteBusinessEvents.SalesforceBulk20ReqTransportTest do
            ]
 
     assert batch.complete?
-    assert batch.next_cursor == %{"SystemModstamp" => "2026-03-01T09:01:00.000Z"}
+    # The largest stamp less the stream's default 300 s lookback.
+    assert batch.next_cursor == %{"SystemModstamp" => "2026-03-01T08:56:00.000Z"}
 
-    # Two pages: the extra download is accounted.
+    # Two pages: the extra download is accounted, and so is every poll
+    # (1 create + 3 polls + 3 downloads).
     assert batch.pk_chunked?
-    assert batch.api_calls_used == 4
+    assert batch.api_calls_used == 7
 
     assert_received {:request, create}
     assert create.method == :post

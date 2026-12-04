@@ -103,7 +103,8 @@ defmodule AshDiscreteBusinessEvents.MixProject do
         "Usage rules" =>
           "https://github.com/lukegalea/ash_discrete_business_events/blob/HEAD/usage-rules.md"
       },
-      files: ~w(lib mix.exs README.md LICENSE LICENSES usage-rules.md docs .formatter.exs)
+      files:
+        ~w(lib mix.exs README.md CHANGELOG.md LICENSE LICENSES usage-rules.md docs .formatter.exs)
     ]
   end
 

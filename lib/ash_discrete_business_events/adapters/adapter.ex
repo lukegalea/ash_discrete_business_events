@@ -32,6 +32,11 @@ defmodule AshDiscreteBusinessEvents.Adapters.Adapter do
       batch (Bulk 2.0: create + poll + retrieve). The sync runner
       accounts calls against the source's `rate_budget` and FAILs the
       job visibly at exhaustion — the feed pauses, it does not degrade.
+    * `deleted?/2` (optional) — whether the source reports a fetched row
+      as deleted (Bulk 2.0: `IsDeleted` is `"true"`). The sync runner
+      stamps such a version `source_metadata["deleted"] = true`, the one
+      deletion marker downstream code reads, whatever the source calls
+      its flag. An adapter without it never marks a row deleted.
 
   ## The boundary's invariants, fixed by design and not up to the adapter
 
@@ -80,4 +85,13 @@ defmodule AshDiscreteBusinessEvents.Adapters.Adapter do
 
   @doc "The API-call cost of one `fetch_batch/5` exchange (budget accounting)."
   @callback api_calls_per_batch() :: pos_integer()
+
+  @doc """
+  Whether the source reports `record` (a row as fetched) as deleted. The
+  sync runner stamps such a version `source_metadata["deleted"] = true`.
+  """
+  @callback deleted?(AshDiscreteBusinessEvents.Dsl.Source.Stream.t(), record :: map()) ::
+              boolean()
+
+  @optional_callbacks deleted?: 2
 end

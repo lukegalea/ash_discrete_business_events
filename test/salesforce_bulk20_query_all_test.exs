@@ -16,6 +16,7 @@ defmodule AshDiscreteBusinessEvents.SalesforceBulk20QueryAllTest do
 
   use ExUnit.Case, async: true
 
+  alias AshDiscreteBusinessEvents.Adapters.SalesforceBulk20
   alias AshDiscreteBusinessEvents.Adapters.Sync
   alias AshDiscreteBusinessEvents.Fixtures.Observations
   alias AshDiscreteBusinessEvents.Fixtures.SourceRecord
@@ -194,6 +195,48 @@ defmodule AshDiscreteBusinessEvents.SalesforceBulk20QueryAllTest do
       assert {:ok, %{landed: 1}} = sync(:task, [deleted], ~U[2026-10-01 15:00:00.000000Z])
       assert {:ok, %{landed: 0}} = sync(:task, [deleted], ~U[2026-10-01 15:00:00.000000Z])
       assert [_one] = Observations.history(id, :task)
+    end
+
+    test "carries the standard deletion marker; live and restored versions do not" do
+      id = "00T" <> String.pad_leading("#{System.unique_integer([:positive])}", 12, "0")
+
+      assert {:ok, %{cursor: cursor}} =
+               sync(:task, [task_row(id, %{})], ~U[2026-10-01 15:00:00.000000Z], sync_run: 7)
+
+      deleted =
+        task_row(id, %{"IsDeleted" => "true", "SystemModstamp" => "2026-10-02T09:30:00.000+0000"})
+
+      assert {:ok, %{cursor: cursor}} =
+               sync(:task, [deleted], ~U[2026-10-02 10:00:00.000000Z],
+                 cursor: cursor,
+                 sync_run: 8
+               )
+
+      # Undeleted from the recycle bin.
+      restored =
+        task_row(id, %{"IsDeleted" => "false", "SystemModstamp" => "2026-10-03T09:30:00.000+0000"})
+
+      assert {:ok, _} =
+               sync(:task, [restored], ~U[2026-10-03 10:00:00.000000Z], cursor: cursor)
+
+      assert [live, gone, back] = Observations.history(id, :task)
+      refute Map.has_key?(live.source_metadata, "deleted")
+      assert gone.source_metadata["deleted"] == true
+      assert gone.source_metadata["sync_run"] == 8
+      refute Map.has_key?(back.source_metadata, "deleted")
+
+      # The source's own flag stays in the payload as sent.
+      assert gone.raw_payload["IsDeleted"] == "true"
+    end
+
+    test "Bulk 2.0 reads a deletion off IsDeleted, as the CSV or as a boolean" do
+      stream = Info.stream_of(Info.source(Host.QueryAll, :salesforce), :task)
+      assert SalesforceBulk20.deleted?(stream, %{"IsDeleted" => "true"})
+      assert SalesforceBulk20.deleted?(stream, %{"IsDeleted" => "TRUE"})
+      assert SalesforceBulk20.deleted?(stream, %{"IsDeleted" => true})
+      refute SalesforceBulk20.deleted?(stream, %{"IsDeleted" => "false"})
+      refute SalesforceBulk20.deleted?(stream, %{"IsDeleted" => ""})
+      refute SalesforceBulk20.deleted?(stream, %{"Id" => "00T1"})
     end
   end
 

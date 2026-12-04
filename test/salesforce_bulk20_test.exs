@@ -250,8 +250,9 @@ defmodule AshDiscreteBusinessEvents.SalesforceBulk20Test do
             auth(:nango, provider: "salesforce")
             cursor(:system_modstamp)
             region(:us)
-            # One batch costs 2 calls; budget 2 allows exactly one.
-            rate_budget(daily: 2)
+            # One batch costs 3 calls (create, one poll, download);
+            # budget 3 allows exactly one.
+            rate_budget(daily: 3)
 
             stream :opportunity do
               select "SELECT Id, StageName, Amount, SystemModstamp FROM Opportunity"

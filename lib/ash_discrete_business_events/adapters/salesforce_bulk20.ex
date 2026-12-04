@@ -27,6 +27,19 @@ defmodule AshDiscreteBusinessEvents.Adapters.SalesforceBulk20 do
   SOQL refuses a quoted datetime. A cursor value that is not a datetime
   is written as a quoted, escaped string literal.
 
+  ## The cursor reaches back
+
+  A query job sees a snapshot. A row committed after it, with a
+  `SystemModstamp` at or below the largest stamp the job returned, would
+  be skipped forever by a cursor strictly after that stamp. So a batch
+  that caught up resumes from its largest stamp LESS the stream's
+  `lookback_seconds` (default 300): the next run re-reads that window.
+  The overlap writes nothing (landing an identical observation is a
+  no-op) and the late row lands. The cursor never moves back past the
+  one the batch started from. A `lookback_seconds` of `0` resumes
+  strictly after the largest stamp; a cursor value that is not a
+  datetime is never shifted.
+
   ## The cursor never cuts a tie
 
   Many rows can share one `SystemModstamp` (a bulk update stamps them
@@ -37,9 +50,14 @@ defmodule AshDiscreteBusinessEvents.Adapters.SalesforceBulk20 do
 
   ordered by `SystemModstamp, Id`, so the rest of a tie, however large,
   comes in the next batch. A batch that is not cut landed every row up
-  to its largest `SystemModstamp`, so its cursor is that value alone,
-  strictly greater from then on. Every row lands exactly once across
-  resumed batches and runs. Every row must therefore carry `Id` and
+  to its largest `SystemModstamp`, so its cursor is that value alone
+  (less the lookback, above). An EMPTY batch that follows a batch the
+  limit cut (the last full batch held exactly `limit` rows) has caught
+  up as well: it resumes from the keyset cursor's stamp less the
+  lookback, never from the keyset cursor itself, so a late row at or
+  before that stamp is still read. Every row lands at least once across
+  resumed batches and runs, and an unchanged row lands only once. Every
+  row must therefore carry `Id` and
   `SystemModstamp`; a batch without them is refused before it lands.
 
   ## Result sets
@@ -59,18 +77,34 @@ defmodule AshDiscreteBusinessEvents.Adapters.SalesforceBulk20 do
   through `land` as a NEW VERSION of its source record (a deleted row's
   `SystemModstamp` moves, so the cursor passes it and its payload
   differs), with the source's own flag on the version — `"IsDeleted"` is
-  `"true"` in the raw payload, exactly as the source sent it. Nothing is
-  hard-deleted and no tombstone is invented: the prior versions stay
-  readable as-of, and what a deletion MEANS (retract a statement, retire
-  a golden record) is the mapping's business.
+  `"true"` in the raw payload, exactly as the source sent it — and the
+  standard deletion marker `source_metadata["deleted"] = true` (see
+  `deleted?/2` and `Adapters.Sync`). Nothing is hard-deleted and no
+  tombstone is invented: the prior versions stay readable as-of, and
+  what a deletion MEANS (retract a statement, retire a golden record) is
+  the mapping's business.
 
   Because the flag is the only signal, a `query_all` stream whose
   `select` omits `IsDeleted` is refused at the first sync, never landed:
   a deleted row that looks live is worse than no deleted rows.
 
+  ## Polling the job
+
+  The job is polled until it completes, waiting between polls with
+  capped exponential backoff: no wait before the first poll, then
+  `initial`, `2 × initial`, … up to `max` (`poll_backoff: {1_000,
+  30_000}` milliseconds by default). A job still in progress after
+  `max_polls` polls (default 120) is `{:error, :job_timeout}`: it is
+  never downloaded, never read as done, and the sync fails with
+  `AshDiscreteBusinessEvents.Adapters.JobTimeout`. The wait goes through
+  `:sleep` (a `(milliseconds -> any)`, default `Process.sleep/1`), so a
+  test injects one that returns at once. Pass these through
+  `Adapters.Sync.run/1`'s `:adapter_opts`.
+
   ## Budget as data (§7)
 
-  Every transport call is accounted against the source's `rate_budget`
+  Every transport call — the job create, EACH poll, and each result
+  download — is accounted against the source's `rate_budget`
   (e.g. `[daily: 250_000]`, the org's daily API budget). Exhaustion
   raises `AshDiscreteBusinessEvents.Adapters.BudgetExhausted` — the job
   FAILs visibly, lineage records it, and the feed PAUSES (the cursor
@@ -101,7 +135,8 @@ defmodule AshDiscreteBusinessEvents.Adapters.SalesforceBulk20 do
   @id_field "Id"
   @deleted_field "IsDeleted"
   @calls_per_batch 3
-  @poll_attempts 120
+  @max_polls 120
+  @poll_backoff {1_000, 30_000}
 
   @doc """
   The transport for this adapter — the `:salesforce_bulk20_transport`
@@ -123,6 +158,42 @@ defmodule AshDiscreteBusinessEvents.Adapters.SalesforceBulk20 do
   @impl true
   def api_calls_per_batch, do: @calls_per_batch
 
+  @doc """
+  Whether the source reports `record` as deleted: its `IsDeleted` is
+  `"true"` (any case, as the CSV result carries it) or `true`. The sync
+  runner stamps such a version `source_metadata["deleted"] = true`.
+  """
+  @impl true
+  def deleted?(_stream, record), do: deleted_flag?(Map.get(record, @deleted_field))
+
+  defp deleted_flag?(true), do: true
+
+  defp deleted_flag?(value) when is_binary(value),
+    do: String.downcase(String.trim(value)) == "true"
+
+  defp deleted_flag?(_value), do: false
+
+  @doc """
+  One query job for `stream` after `cursor`: create, poll until complete,
+  download.
+
+  `opts`, besides the `Adapters.Adapter` ones (`:api_calls_used`,
+  `:limit`):
+
+    * `:transport` — the `SalesforceBulk20.Transport` (default
+      `transport/0`).
+    * `:max_polls` — polls before the job is a `:job_timeout` (default
+      #{@max_polls}).
+    * `:poll_backoff` — `{initial_ms, max_ms}`, the capped exponential
+      wait between polls (default `#{inspect(@poll_backoff)}`).
+    * `:sleep` — how to wait, `(milliseconds -> any)` (default
+      `Process.sleep/1`).
+
+  Returns `{:error, :job_timeout}` when the job is still in progress
+  after `:max_polls` polls, and `{:error, %BudgetExhausted{}}` when the
+  next call (create, poll or download) would overspend the source's
+  `rate_budget`.
+  """
   @impl true
   def fetch_batch(source, stream, conn, cursor, opts) do
     transport = Keyword.get(opts, :transport, transport())
@@ -133,19 +204,21 @@ defmodule AshDiscreteBusinessEvents.Adapters.SalesforceBulk20 do
     soql = soql(stream, cursor, limit)
     opts = Keyword.put(opts, :operation, operation(stream))
 
-    # Two certain spends per batch: the job create and the results
-    # download (PK-chunked downloads spend extra retrieves — accounted).
+    # Every call is budgeted before it is made: the create, each poll,
+    # the download (PK-chunked downloads spend extra retrieves — accounted
+    # after the fact, as the chunking is only known then).
     with :ok <- budget_check(budget, calls_used, 1),
          {:ok, job_id} <- transport.create_query_job(conn, soql, opts),
-         :ok <- poll_until_complete(transport, conn, job_id, opts),
-         :ok <- budget_check(budget, calls_used, 2),
+         {:ok, calls_used} <-
+           poll_until_complete(transport, conn, job_id, budget, calls_used + 1, opts),
+         :ok <- budget_check(budget, calls_used, 1),
          {:ok, %{records: records, pk_chunked?: chunked?}} <-
            transport.download_results(conn, job_id, opts),
          records = maybe_limit(records, limit),
          :ok <- check_cursor_fields(stream, records),
          :ok <- check_deletion_flag(stream, records) do
       complete? = complete?(records, limit)
-      next_cursor = next_cursor(records, cursor, complete?)
+      next_cursor = next_cursor(records, cursor, complete?, lookback(stream))
 
       {:ok,
        %{
@@ -153,10 +226,15 @@ defmodule AshDiscreteBusinessEvents.Adapters.SalesforceBulk20 do
          next_cursor: next_cursor,
          complete?: complete?,
          pk_chunked?: chunked?,
-         api_calls_used: calls_used + calls_spent(chunked?)
+         api_calls_used: calls_used + download_calls(chunked?)
        }}
     end
   end
+
+  defp lookback(%{lookback_seconds: seconds}) when is_integer(seconds) and seconds >= 0,
+    do: seconds
+
+  defp lookback(_stream), do: 0
 
   # The Bulk 2.0 job operation for the stream — `queryAll` also returns
   # deleted and archived rows. The transport receives it as the
@@ -286,21 +364,49 @@ defmodule AshDiscreteBusinessEvents.Adapters.SalesforceBulk20 do
     "'" <> escaped <> "'"
   end
 
-  defp poll_until_complete(transport, conn, job_id, opts) do
-    # Polls are capped by attempts, not budgeted individually: the two
-    # certain spends (create + download) are the budgeted units.
-    Enum.reduce_while(1..@poll_attempts, :ok, fn _attempt, :ok ->
-      case transport.job_state(conn, job_id, opts) do
-        {:ok, :completed} -> {:halt, :ok}
-        {:ok, :in_progress} -> {:cont, :ok}
-        {:error, _} = error -> {:halt, error}
-      end
-    end)
+  # Polls until the job completes: each poll is a budgeted API call, the
+  # wait between polls backs off exponentially up to a cap, and a job
+  # still in progress after the last poll is a timeout — never read as
+  # done. Returns the calls spent so far.
+  defp poll_until_complete(transport, conn, job_id, budget, calls_used, opts) do
+    poll = %{
+      transport: transport,
+      conn: conn,
+      job_id: job_id,
+      budget: budget,
+      opts: opts,
+      max_polls: Keyword.get(opts, :max_polls, @max_polls),
+      backoff: Keyword.get(opts, :poll_backoff, @poll_backoff),
+      sleep: Keyword.get(opts, :sleep, &Process.sleep/1)
+    }
+
+    poll(poll, 1, calls_used)
   end
 
+  defp poll(%{max_polls: max_polls}, attempt, _calls_used) when attempt > max_polls,
+    do: {:error, :job_timeout}
+
+  defp poll(poll, attempt, calls_used) do
+    with :ok <- budget_check(poll.budget, calls_used, 1),
+         {:ok, state} <- poll.transport.job_state(poll.conn, poll.job_id, poll.opts) do
+      after_poll(state, poll, attempt, calls_used + 1)
+    end
+  end
+
+  defp after_poll(:completed, _poll, _attempt, calls_used), do: {:ok, calls_used}
+
+  defp after_poll(:in_progress, poll, attempt, calls_used) do
+    if attempt < poll.max_polls, do: poll.sleep.(backoff(poll.backoff, attempt))
+    poll(poll, attempt + 1, calls_used)
+  end
+
+  # The wait after the `attempt`-th poll: initial · 2^(attempt − 1),
+  # capped.
+  defp backoff({initial, max}, attempt), do: min(initial * Integer.pow(2, attempt - 1), max)
+
   # PK-chunked downloads spend extra retrieve calls — accounted.
-  defp calls_spent(true), do: 4
-  defp calls_spent(false), do: 2
+  defp download_calls(true), do: 3
+  defp download_calls(false), do: 1
 
   defp budget(source) do
     case source.rate_budget[:daily] do
@@ -330,28 +436,60 @@ defmodule AshDiscreteBusinessEvents.Adapters.SalesforceBulk20 do
   defp maybe_limit(records, limit), do: Enum.take(records, limit)
 
   # A complete batch landed every row up to its largest SystemModstamp:
-  # resume STRICTLY AFTER it (an equal-timestamp boundary must not re-land
-  # forever). Records carry ISO strings from the API; the comparison is
-  # on the parsed instant when both sides parse, falling back to the
-  # string ordering.
+  # resume after it LESS the stream's lookback, so a row committed after
+  # the query's snapshot with a stamp at or below that maximum is read by
+  # the next run (the re-read overlap lands as identical no-ops). Records
+  # carry ISO strings from the API; the comparison is on the parsed
+  # instant when both sides parse, falling back to the string ordering.
+  # The cursor never moves back past a plain cursor the batch started
+  # from (the row that set the old maximum may have left the result set).
   #
   # A batch cut by the limit may have cut a tie: resume after its LAST
-  # row, in the query's `SystemModstamp, Id` order, keyed on both.
-  defp next_cursor([], cursor, _complete?), do: cursor || %{}
+  # row, in the query's `SystemModstamp, Id` order, keyed on both — no
+  # lookback inside a run; the batch that catches up applies it.
+  #
+  # An empty batch has caught up too. When the batch before it was full,
+  # the run is still on that batch's keyset cursor `{T, Id}`: resume from
+  # T less the lookback, as any caught-up batch does, or a row committed
+  # late at or before T would be skipped forever (and a quiet stream would
+  # keep the keyset cursor). A plain cursor already reaches back; it
+  # stays as it is.
+  defp next_cursor([], %{@cursor_field => value, @id_field => id}, _complete?, lookback)
+       when not is_nil(value) and not is_nil(id),
+       do: %{@cursor_field => reach_back(value, lookback)}
 
-  defp next_cursor(records, _cursor, false = _complete?) do
+  defp next_cursor([], cursor, _complete?, _lookback), do: cursor || %{}
+
+  defp next_cursor(records, _cursor, false = _complete?, _lookback) do
     last = List.last(records)
     %{@cursor_field => Map.fetch!(last, @cursor_field), @id_field => Map.fetch!(last, @id_field)}
   end
 
-  defp next_cursor(records, _cursor, true = _complete?) do
-    max_value =
+  defp next_cursor(records, cursor, true = _complete?, lookback) do
+    resume_from =
       records
       |> Enum.map(&Map.get(&1, @cursor_field))
       |> Enum.max(&cursor_compare/2)
+      |> reach_back(lookback)
 
-    %{@cursor_field => max_value}
+    %{@cursor_field => not_before(resume_from, cursor)}
   end
+
+  defp reach_back(value, 0), do: value
+
+  defp reach_back(value, seconds) do
+    case parse_dt(value) do
+      {:ok, dt} -> dt |> DateTime.add(-seconds, :second) |> datetime_literal()
+      :error -> value
+    end
+  end
+
+  defp not_before(value, %{@cursor_field => previous} = cursor)
+       when not is_map_key(cursor, @id_field) and not is_nil(previous) do
+    if cursor_compare(previous, value), do: previous, else: value
+  end
+
+  defp not_before(value, _cursor), do: value
 
   defp complete?(records, limit) when is_integer(limit), do: length(records) < limit
   defp complete?(_records, _limit), do: true

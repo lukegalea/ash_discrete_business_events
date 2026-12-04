@@ -14,6 +14,7 @@ path = [
   ".formatter.exs",
   ".github/**/*.yml",
   ".gitignore",
+  "CHANGELOG.md",
   "README.md",
   "REUSE.toml",
   "docs/**/*.md",

@@ -4,7 +4,7 @@
 
 defmodule AshDiscreteBusinessEvents.Mappings.Digest do
   @moduledoc """
-  The keyed digest behind the `digest` mapping operator.
+  The keyed `digest` mapping operator.
 
   A digest lets the ledger say "these two events involve the same
   address" without holding the address: it is the lowercase hex
@@ -15,14 +15,54 @@ defmodule AshDiscreteBusinessEvents.Mappings.Digest do
   ## The contract
 
     * `normalize: :email` — trim, then lowercase.
-    * `normalize: :phone` — keep a leading `+`, drop every other
-      non-digit.
+    * `normalize: :phone` — E.164, `"+<digits>"`. See below.
     * `normalize: :none` — the value is used unchanged.
-    * A nil or blank input (blank after normalisation) gives `nil`.
+    * A nil or blank input (blank after normalisation, or a phone value
+      with no digits at all, such as `"N/A"` or `"-"`) gives `nil`.
     * The output is lowercase hex, 64 characters.
 
-  The same contract is implemented by `ash_mdm`, so a digest computed by
-  either package compares equal to one computed by the other.
+  A digest computed by another implementation of this contract must
+  follow the same rules, phone rules included, to compare equal. The
+  vectors in `test/digest_test.exs` (secret `String.duplicate("k", 32)`)
+  are the contract; `+1 416 555 0199`, `416-555-0199` and `1-416-555-0199`
+  (default country code `"1"`) are one number and one digest.
+
+  ### Phone numbers
+
+    1. The value is trimmed. A value with no digits at all (`"N/A"`,
+       `"TBD"`, `"none"`, `"-"`) gives `nil`: it carries no number, so
+       it has no match key. Every other rule below applies only to a
+       value that holds a digit.
+    2. A leading label — letters, spaces and `.`, ending in `:`, as in
+       `Tel: `, `Phone: ` or `Tel.: ` — is dropped.
+    3. The number ends at the first extension marker — any letter (`x`,
+       `ext`, `ext.`, `extension`), `#`, `;` (RFC 3966 `;ext=`) or `,` —
+       and whatever follows is ignored. A value with no digits before
+       the marker is refused (`x12`, or `Tel 416…` with no colon after
+       the label).
+    4. `(0)` — the national trunk zero written inside an international
+       number, as in `+44 (0)20 7946 0000` — is removed.
+    5. The number may hold only ASCII digits, spaces, `-`, `.`, `(`,
+       `)`, `/` and one leading `+`; anything else (a `+` mid-string, a
+       non-ASCII digit) is refused.
+    6. With a leading `+` the digits are the E.164 number.
+    7. Without one the number is national and needs
+       `config :ash_discrete_business_events, :default_country_code, "1"`
+       (`"1"`, `"+1"` or `1`; 1 to 3 digits; read at call time). With no
+       default a national number is refused — the country is never
+       guessed. A national number starting with an international dialling
+       prefix (`00`, or `011` for country code 1) is refused: write it
+       with `+`. The trunk prefix is dropped — a leading `1` before ten
+       digits for country code 1; nothing for Italy (`39`), where the
+       leading 0 is part of the number; one leading `0` otherwise — and
+       `+<country code>` is put in front.
+    8. Country code 1 numbers must have exactly 10 digits after the 1;
+       any number must have 7 to 15 digits in all (the E.164 maximum).
+       Integers are read through `to_string/1`, so they are national
+       numbers.
+
+  A refusal is an `{:error, message}`; the message never contains any
+  part of the value, which is personal data.
 
   ## The secret
 
@@ -67,6 +107,7 @@ defmodule AshDiscreteBusinessEvents.Mappings.Digest do
   def normalize(value, normalize) when is_binary(value) do
     case do_normalize(value, normalize) do
       "" -> {:ok, nil}
+      {:error, _} = error -> error
       normalised -> {:ok, normalised}
     end
   end
@@ -76,20 +117,117 @@ defmodule AshDiscreteBusinessEvents.Mappings.Digest do
 
   defp do_normalize(value, :email), do: value |> String.trim() |> String.downcase()
 
-  defp do_normalize(value, :phone) do
-    trimmed = String.trim(value)
-    digits = String.replace(trimmed, ~r/\D/u, "")
-
-    cond do
-      digits == "" -> ""
-      String.starts_with?(trimmed, "+") -> "+" <> digits
-      true -> digits
-    end
-  end
+  defp do_normalize(value, :phone), do: normalize_phone(String.trim(value))
 
   defp do_normalize(value, :none) do
     if String.trim(value) == "", do: "", else: value
   end
+
+  # E.164, in order: a value without a digit has no number (nil); drop a
+  # leading label, cut at the extension marker, refuse anything that is
+  # not a phone-number character, take the digits, then either accept the
+  # international number (`+`) or complete a national one with the
+  # configured country code. No error message carries any part of the value.
+  defp any_digit, do: ~r/\p{Nd}/u
+  defp leading_label, do: ~r/\A\p{L}[\p{L}\s.]*:\s*/u
+  defp extension_marker, do: ~r/[\p{L}#;,]/u
+  defp number_chars, do: ~r/\A\+?[0-9\s\-.()\/]*\z/u
+  @max_digits 15
+  @min_digits 7
+
+  defp normalize_phone(trimmed) do
+    if Regex.match?(any_digit(), trimmed),
+      do: read_phone(Regex.replace(leading_label(), trimmed, "")),
+      else: ""
+  end
+
+  defp read_phone(unlabelled) do
+    [number | _extension] = Regex.split(extension_marker(), unlabelled, parts: 2)
+    number = number |> String.replace("(0)", "") |> String.trim()
+    digits = String.replace(number, ~r/[^0-9]/, "")
+
+    cond do
+      not Regex.match?(number_chars(), number) ->
+        {:error,
+         "cannot digest a phone number: it holds a character other than digits, spaces, " <>
+           "- . ( ) / and one leading +"}
+
+      digits == "" ->
+        {:error,
+         "cannot digest a phone number: it has no digits before its first letter or " <>
+           "extension marker (a leading label ends in a colon, as in \"Tel: \")"}
+
+      String.starts_with?(number, "+") ->
+        validate_e164(digits)
+
+      true ->
+        national_to_e164(digits)
+    end
+  end
+
+  defp national_to_e164(digits) do
+    with {:ok, country_code} <- default_country_code(),
+         :ok <- refuse_international_prefix(digits, country_code) do
+      validate_e164(country_code <> strip_trunk_prefix(digits, country_code))
+    end
+  end
+
+  defp default_country_code do
+    case Application.get_env(:ash_discrete_business_events, :default_country_code) do
+      nil ->
+        {:error,
+         "cannot digest a phone number without a country code: write it with a leading +, " <>
+           "or configure :default_country_code"}
+
+      setting ->
+        parse_country_code(setting)
+    end
+  end
+
+  defp parse_country_code(setting) when is_integer(setting) and setting > 0,
+    do: parse_country_code(Integer.to_string(setting))
+
+  defp parse_country_code(setting) when is_binary(setting) do
+    case Regex.run(~r/\A\+?([1-9][0-9]{0,2})\z/, setting) do
+      [_, country_code] -> {:ok, country_code}
+      nil -> invalid_country_code()
+    end
+  end
+
+  defp parse_country_code(_setting), do: invalid_country_code()
+
+  defp invalid_country_code do
+    {:error,
+     ":default_country_code must be 1 to 3 digits with no leading zero, written \"1\", " <>
+       "\"+1\" or 1 (an integer)"}
+  end
+
+  defp refuse_international_prefix(digits, country_code) do
+    if String.starts_with?(digits, "00") or
+         (country_code == "1" and String.starts_with?(digits, "011")) do
+      {:error,
+       "cannot digest a phone number written with an international dialling prefix: " <>
+         "write it with a leading + instead"}
+    else
+      :ok
+    end
+  end
+
+  # NANP: a leading 1 before ten digits. Italy: the leading 0 is part of
+  # the number. Everywhere else: one leading 0.
+  defp strip_trunk_prefix("1" <> rest, "1") when byte_size(rest) == 10, do: rest
+  defp strip_trunk_prefix(digits, "39"), do: digits
+  defp strip_trunk_prefix("0" <> rest, country_code) when country_code != "1", do: rest
+  defp strip_trunk_prefix(digits, _country_code), do: digits
+
+  defp validate_e164("1" <> national) when byte_size(national) != 10,
+    do: {:error, "cannot digest a phone number: a +1 number has exactly 10 digits after the 1"}
+
+  defp validate_e164(digits)
+       when byte_size(digits) < @min_digits or byte_size(digits) > @max_digits,
+       do: {:error, "cannot digest a phone number: it must have 7 to 15 digits in all"}
+
+  defp validate_e164(digits), do: "+" <> digits
 
   @doc """
   The digest of `value` under the configured secret.

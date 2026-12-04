@@ -72,6 +72,13 @@ defmodule AshDiscreteBusinessEvents.Dsl do
         select "SELECT Id, Name, Amount, SystemModstamp FROM Opportunity"
         where "StageName = 'Closed Won'"
       end
+      """,
+      """
+      # re-read a wider window for a source that commits late
+      stream :opportunity do
+        select "SELECT Id, CloseDate, SystemModstamp FROM Opportunity"
+        lookback_seconds 600
+      end
       """
     ],
     target: AshDiscreteBusinessEvents.Dsl.Source.Stream,
@@ -105,8 +112,20 @@ defmodule AshDiscreteBusinessEvents.Dsl do
           "Also return rows the source reports as deleted or archived. For Bulk API 2.0 " <>
             "this runs the job as `queryAll` instead of `query`. A deleted row lands as a " <>
             "new version of its source record, carrying the source's deletion flag " <>
-            "(`IsDeleted`), which the `select` must therefore include. It is never a hard " <>
-            "delete. Default `false`: a plain `query`."
+            "(`IsDeleted`), which the `select` must therefore include, and the standard " <>
+            "marker `source_metadata[\"deleted\"] = true`. It is never a hard delete. " <>
+            "Default `false`: a plain `query`."
+      ],
+      lookback_seconds: [
+        type: :non_neg_integer,
+        default: 300,
+        doc:
+          "How far the cursor reaches back, in seconds. A batch that caught up resumes from " <>
+            "its largest cursor value (`SystemModstamp`) less this, not strictly after it: a " <>
+            "row committed after the query's snapshot with a stamp at or below that value is " <>
+            "fetched by the next run. Landing is idempotent, so the overlap writes nothing. " <>
+            "Set it above the source's longest commit delay; `0` resumes strictly after the " <>
+            "largest value. Default 300."
       ]
     ]
   }

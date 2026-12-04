@@ -7,7 +7,7 @@ defmodule AshDiscreteBusinessEvents.Adapters.BudgetExhausted do
   The source's `rate_budget` is spent — the job FAILs visibly (§7: the
   feed pauses, it does not degrade). Carries what the completed portion
   of the run achieved so the caller can park the cursor there: the next
-  sync resumes strictly after it. `refused` lists the rows the completed
+  sync resumes from it. `refused` lists the rows the completed
   portion refused (see `Adapters.Sync`), which that cursor has passed.
   """
 

@@ -95,13 +95,27 @@ platform through.
   two tests landing the same external id deadlock on the exclusion
   constraint's row locks (the ash:testing deadlock rule).
 - The raw table is RANGE-partitioned by `fetched_at`, monthly (BIZEV-12).
-  ash_postgres codegen does not model partitioning, so the partitioned
-  parent and its DEFAULT partition are a hand-maintained migration in the
-  host (`priv/test_repo/migrations/20261017100000_partition_source_records.exs`
-  is the shape). The identity exclusion is enforced per partition.
-- Create explicit months with `Retention.ensure_partition!/2` — it adds
-  the per-partition identity exclusion. Rows outside any explicit month
-  land in the DEFAULT partition, which `purge_before/3` never drops.
+  ash_postgres codegen does not model partitioning: let codegen create the
+  plain table from the resource, then convert it in a migration of your
+  own with `Retention.Migration.partition_by_month("<table>", months: [...])`
+  — never copy the column list by hand. The identity exclusion is enforced
+  per partition, DEFAULT included (`Retention.Migration.default_exclusion/1`
+  adds it to a table partitioned without it). The conversion locks the
+  plain table `ACCESS EXCLUSIVE` before it reads a row, so it must run
+  inside the migration's transaction: never `@disable_ddl_transaction`
+  on that migration.
+- Schedule `Retention.ensure_partitions!(repo, "<table>", months_ahead: n)`
+  (an Oban cron worker in your app, daily is plenty): it keeps the current
+  month and the next `n` partitioned, each with the identity exclusion,
+  and moves rows that already landed in DEFAULT into their new month.
+  `Retention.ensure_partition!/2,3` does one month. Both take a
+  transaction-level advisory lock keyed on the table, so running the
+  schedule on several nodes is safe; never wrap them in a lock of your
+  own. Rows outside any explicit month land in DEFAULT, which
+  `purge_before/3` never drops.
+- After partitioning, a codegen migration that re-creates the primary
+  key or the identity on the parent fails on the partitioned table: edit
+  such a migration by hand.
 
 ## Working with the ledger (BIZEV-4)
 
@@ -152,8 +166,21 @@ platform through.
   sync-run record, and persist the returned `cursor`. Budget exhaustion
   returns `{:error, %Adapters.BudgetExhausted{landed:, cursor:, refused:}}`
   — the job fails visibly and the feed pauses at that cursor.
+- A source-side job still in progress when the adapter's poll limit runs
+  out returns `{:error, %Adapters.JobTimeout{landed:, cursor:, refused:}}`
+  — never a download of an unfinished job. Park the cursor it carries.
+  Bulk 2.0 polls back off exponentially (`:max_polls`, `:poll_backoff`,
+  `:sleep` through `Sync.run/1`'s `:adapter_opts`; inject `sleep:` in
+  tests), and every poll counts against the `rate_budget`.
 - Persist the cursor map exactly as returned; never rebuild it from one
   field. It may carry `Id` as well as `SystemModstamp` (see below).
+- Pass `sync_run:` (your sync-run record's id, a string or an integer)
+  to stamp every version the run lands with
+  `source_metadata["sync_run"]`, and select them with
+  `Sync.landed_versions(source_record, sync_run)` (every version that
+  run landed, superseded ones included; it reads the table directly,
+  outside the resource's policies). Never select a run's versions by
+  `fetched_at`.
 - Tokens come from the configured `Adapters.AuthProvider`; a connection
   id is never an action argument. CI runs adapters against fixture
   transports, never a live org.
@@ -171,10 +198,16 @@ platform through.
   `SystemModstamp > t OR (SystemModstamp = t AND Id > last_id)`, so the
   rest of a tie, however large, comes in the next batch. A batch that is
   not cut landed everything up to its largest stamp, so it resumes
-  strictly after that stamp alone. Every row lands exactly once across
-  resumed runs. The stream's `select` must include `Id` and
-  `SystemModstamp`; a row without them fails the batch before anything
-  lands.
+  from that stamp alone, less the stream's `lookback_seconds` (default
+  300): a row committed late, stamped at or below the largest stamp a
+  job returned, is read by the next run, and the re-read overlap lands
+  as identical no-ops. An empty batch after a full one (the last batch
+  held exactly `limit` rows) resumes the same way, from the keyset
+  cursor's stamp less the lookback. Set `lookback_seconds` above the
+  source's longest commit delay; never `0` unless the source commits in
+  stamp order. The
+  stream's `select` must include `Id` and `SystemModstamp`; a row without
+  them fails the batch before anything lands.
 - **Datetime cursors are unquoted SOQL literals**, UTC, millisecond
   precision (`SystemModstamp > 2026-01-04T11:31:15.000Z`) — SOQL refuses
   a quoted datetime. A cursor value that is not a datetime is written as
@@ -184,6 +217,17 @@ platform through.
   spliced into the query verbatim: write it in the DSL, never build it
   from user input or runtime values. The `select` itself carries no
   WHERE.
+- **Rows land exactly as fetched.** There is no per-stream rewrite
+  before landing: normalise values in a mapping (`map … type:`,
+  `decode`, `digest … normalize:`), so the raw layer stays raw and
+  changing a normalisation re-runs a mapping instead of re-versioning
+  every row.
+- **Test streams against `Adapters.SalesforceBulk20.StrictTransport`**
+  (`stage/2` rows, `transport: StrictTransport`), never a transport of
+  your own: it answers the adapter's SOQL as an org would (cursor and
+  keyset conditions, `WHERE` comparisons or registered predicates,
+  `query`/`queryAll`, order, `LIMIT`, projection, quoted CSV pages, jobs
+  in progress) and refuses any other query.
 
 ## Region per record
 
@@ -296,11 +340,16 @@ platform through.
   default stays `query`. Only set it where deleted or archived rows are
   wanted.
 - A deleted row lands as a **new version** of its source record, with the
-  source's own flag (`"IsDeleted" => "true"`) on that version. It is
-  never a hard delete and the adapter writes no tombstone: earlier
-  versions stay readable as-of, and a mapping decides what the deletion
-  means (for example `decode :record_state, from: "IsDeleted", cases:
-  %{"true" => "deleted", "false" => "live"}`).
+  source's own flag (`"IsDeleted" => "true"`) in its raw payload and the
+  standard marker `source_metadata["deleted"] = true` on that version.
+  Downstream code that asks "is this version a deletion?" reads
+  `source_metadata["deleted"]`, never a source's field name; live
+  versions carry no `"deleted"` key. An adapter reports deletions through
+  the optional `deleted?/2` callback. It is never a hard delete and the
+  adapter writes no tombstone: earlier versions stay readable as-of, and
+  a mapping decides what the deletion means (for example
+  `decode :record_state, from: "IsDeleted", cases: %{"true" => "deleted",
+  "false" => "live"}`).
 - The stream's `select` MUST include `IsDeleted`. A `query_all` stream
   whose rows carry no `IsDeleted` fails the sync visibly before anything
   lands — never land a deleted row that looks live.
@@ -328,8 +377,33 @@ platform through.
   writes only to a target ending in `_digest`.
 - `digest :x_digest, from: "Path", normalize: :email | :phone | :none`
   writes the lowercase hex HMAC-SHA256 of the normalised value (`:email`:
-  trim, lowercase; `:phone`: keep a leading `+`, drop other non-digits).
-  A nil or blank value writes nothing. The secret is a host
+  trim, lowercase; `:phone`: E.164, `+<digits>`, extensions dropped).
+  A nil or blank value writes nothing, and so does a phone value with no
+  digits at all (`N/A`, `TBD`, `none`, `-`): no match key, and the row
+  still maps.
+- Phone values: a leading label ending in a colon (`Tel: `, `Phone: `) is
+  dropped; the number ends at the first letter, `#`, `;` or `,`. A number
+  without a leading `+` needs
+  `config :ash_discrete_business_events, :default_country_code, "1"`;
+  without it the number is refused, never guessed. Set the default only
+  when every national number of the source really is from that country.
+  A value whose digits cannot be read as one number is refused: no digits
+  before the first letter (`x12`, `Tel 416…` without a colon), `00`/`011`
+  dialling prefixes, characters other than ASCII digits, spaces,
+  `- . ( ) /` and one leading `+`, a `+1` number without ten national
+  digits, fewer than 7 or more than 15 digits. Refusals fail the mapping
+  run and never echo the value. Do not clean placeholders out of the raw
+  layer to dodge a refusal: placeholders already digest to nothing.
+- The phone contract vectors (secret `String.duplicate("k", 32)`):
+  - `+1 416 555 0199`, `+1 416 555 0199 ext. 12`, `+1-416-555-0199;ext=12`,
+    `Phone: +1 416 555 0199`, and with default `"1"` also `416-555-0199`,
+    `1-416-555-0199`, `416.555.0199 x12`, `Tel: 416-555-0199` →
+    `+14165550199`, digest `a65dced4a97c1b0a4cd2298d8d92952a6083e48746549b665f7c3a03702544c0`;
+  - `+44 (0)20 7946 0000`, and with default `"44"` `020 7946 0000` →
+    `+442079460000`, digest `290cd181a149eb35649a39089f65cdcb82438248a6c643ca0d1acd18158e6521`;
+  - `N/A`, `TBD`, `none`, `-` → no digest (`nil`), any default;
+  - `416-555-0199` with no default, `Tel 416-555-0199`, `x12` → refused.
+- The digest secret is a host
   `{module, function, args}` in
   `config :ash_discrete_business_events, :digest_secret` and nowhere else
   (no `secret:` option; a stored artifact carrying one fails validation —
