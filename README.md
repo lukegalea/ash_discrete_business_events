@@ -306,8 +306,21 @@ digest :phone_digest, from: "ContactPhone", normalize: :phone
 ```
 
 - `normalize` is required: `:email` (trim, then lowercase), `:phone`
-  (keep a leading `+`, drop every other non-digit) or `:none`
-  (unchanged).
+  (E.164, below) or `:none` (unchanged).
+- `:phone` writes the number as E.164, `+<digits>`, so one number digests
+  alike however it was spelled. Extensions are dropped (the number ends at
+  the first letter, `#`, `;` or `,`: `x12`, `ext. 12`, `;ext=12`), and
+  `(0)` inside an international number is removed. A number written with
+  a leading `+` carries its country code. A number without one needs
+  `config :ash_discrete_business_events, :default_country_code, "1"`
+  (read at call time; default none): its trunk prefix is dropped (a
+  leading `1` before ten digits for country code 1, a leading `0`
+  otherwise, none for Italy, `39`) and `+<code>` is prefixed. Without a
+  default, a national number is **refused** — never guessed. Numbers with
+  a dialling prefix (`00`, `011`), characters other than digits, spaces,
+  `-`, `.`, `(`, `)`, `/` and one leading `+`, a country code 1 number
+  without exactly ten national digits, and numbers outside 7–15 digits
+  are refused too. A refusal fails the run and never echoes the value.
 - A nil or blank value gives no digest: the target is not written, like
   every other operator.
 - The secret is a `{module, function, args}` the host owns, set once in
@@ -334,6 +347,16 @@ package compares equal. With the secret `String.duplicate("k", 32)`:
 | `:email` | `"  Jane.Doe@Example.COM "` | `jane.doe@example.com` | `a7a5e5854a251683ffa032c41afbb970213105c294c3349b502d56ea32d89a42` |
 | `:phone` | `" +1 (555) 010-0199 "` | `+15550100199` | `d9f95a9f02f3b6347da530976fc2ee5496d032b4aaaf2ec200cfcc2e5b64beea` |
 | `:none` | `"Synthetic Value 42"` | `Synthetic Value 42` | `f2784317156bec33396ff2924df4d8803eee912671d4b50c402cecc22446fa9b` |
+
+The E.164 phone vectors (`:default_country_code` as shown):
+
+| Input | Default | Normalised | Digest |
+|---|---|---|---|
+| `"+1 416 555 0199"`, `"+1 416 555 0199 ext. 12"`, `"+1-416-555-0199;ext=12"` | — | `+14165550199` | `a65dced4a97c1b0a4cd2298d8d92952a6083e48746549b665f7c3a03702544c0` |
+| `"416-555-0199"`, `"1-416-555-0199"`, `"416.555.0199 x12"` | `"1"` | `+14165550199` | `a65dced4a97c1b0a4cd2298d8d92952a6083e48746549b665f7c3a03702544c0` |
+| `"+44 (0)20 7946 0000"` | — | `+442079460000` | `290cd181a149eb35649a39089f65cdcb82438248a6c643ca0d1acd18158e6521` |
+| `"020 7946 0000"` | `"44"` | `+442079460000` | `290cd181a149eb35649a39089f65cdcb82438248a6c643ca0d1acd18158e6521` |
+| `"416-555-0199"` | none | refused | — |
 
 ### Rules as data
 
@@ -519,11 +542,15 @@ rejected outright (ADR 0011).
 
 **`Adapters.SalesforceBulk20`** implements the vertical (§7): one query
 job per sync — `WHERE (<stream where>) AND (<cursor condition>) ORDER BY
-SystemModstamp, Id` — polled to completion, results downloaded page by
-page (each extra page an accounted API call) and parsed as RFC 4180 CSV
-by `Adapters.SalesforceBulk20.CSV`, so quoted fields keep their commas,
-doubled quotes and line breaks. **Budgets are data**: every
-transport call is accounted against the source's `rate_budget`;
+SystemModstamp, Id` — polled to completion with capped exponential
+backoff, results downloaded page by page (each extra page an accounted
+API call) and parsed as RFC 4180 CSV by `Adapters.SalesforceBulk20.CSV`,
+so quoted fields keep their commas, doubled quotes and line breaks. A job
+still in progress when the poll limit runs out (`max_polls`, default 120)
+is never downloaded as if done: `Sync.run/1` returns
+`{:error, %Adapters.JobTimeout{landed:, cursor:, refused:}}` and the feed
+pauses. **Budgets are data**: every transport call — the create, each
+poll, each download — is accounted against the source's `rate_budget`;
 exhaustion raises `Adapters.BudgetExhausted` inside the job — the job FAILs
 visibly, lineage records it, `Sync.run/1` returns
 `{:error, %Adapters.BudgetExhausted{landed:, cursor:}}`, and the feed PAUSES
@@ -535,7 +562,11 @@ adapter against fixture transports, never a live org).
 **The cursor.** Datetime cursor values are written as unquoted SOQL
 literals (`SystemModstamp > 2026-01-04T11:31:15.000Z`, UTC, milliseconds);
 SOQL refuses a quoted datetime. A batch that is not cut by `limit:`
-resumes strictly after its largest `SystemModstamp`. A batch the limit
+resumes from its largest `SystemModstamp` **less the stream's
+`lookback_seconds`** (default 300): a row committed after the query's
+snapshot with a stamp at or below that maximum is read by the next run,
+and the re-read overlap lands as identical no-ops. `lookback_seconds 0`
+resumes strictly after the maximum. A batch the limit
 cuts may have cut a tie of equal stamps, so it resumes from a keyset
 cursor — the last row's `SystemModstamp` **and** `Id`:
 
@@ -544,8 +575,24 @@ SystemModstamp > T OR (SystemModstamp = T AND Id > 'last id')
 ```
 
 The rest of the tie, however large, comes in the next batch, and every
-row lands exactly once across resumed runs. Persist the cursor map as
-returned; the stream's `select` must include `Id` and `SystemModstamp`.
+row is served exactly once across the resumed batches. Persist the cursor
+map as returned; the stream's `select` must include `Id` and
+`SystemModstamp`.
+
+**Normalising rows.** `normalize {module, function, args}` on a stream
+rewrites each row before it lands (canonical datetime formats, say):
+`apply(module, function, [row | args])` returns `{:ok, row}` or
+`{:error, reason}`. A row it refuses (or answers anything else for) is
+refused and reported in the summary's `refused`, never landed
+half-normalised; a normaliser that raises fails the run before its batch
+lands.
+
+```elixir
+stream :opportunity do
+  select "SELECT Id, CloseDate, SystemModstamp FROM Opportunity"
+  normalize {MyApp.Canonical, :dates, [["CloseDate"]]}
+end
+```
 
 **A static filter.** `where` on a stream is a SOQL condition, written in
 parentheses and ANDed with the cursor condition. It is trusted source
@@ -609,6 +656,7 @@ landing deleted rows that look live.
     stream: Info.stream_of(source, :opportunity),
     source_record: MyApp.Platform.SourceRecord,
     cursor: last_sync_run.cursor,          # cursor-as-data, never job args
+    sync_run: sync_run.id,                 # stamped on every landed version
     lineage_job:
       AshDiscreteBusinessEvents.Lineage.job(:sync,
         source: :salesforce, stream: :opportunity
@@ -617,8 +665,29 @@ landing deleted rows that look live.
 
 summary.landed   # NEW periods (identical re-observations are no-ops)
 summary.cursor   # the water mark to persist on the sync-run record
-summary.refused  # rows a region_resolver refused (always [] without one)
+summary.refused  # rows a normaliser or region_resolver refused ([] without them)
+
+# the versions THIS run landed, for the next step (map, project, notify):
+AshDiscreteBusinessEvents.Adapters.Sync.landed_versions(
+  MyApp.Platform.SourceRecord,
+  sync_run.id
+)
 ```
+
+With `sync_run:`, every version the run lands carries the reference in
+`source_metadata["sync_run"]`. An identical re-observation lands nothing
+and keeps the reference of the run that landed it, so the versions
+stamped with a reference are exactly the versions that run landed.
+
+**Testing a stream.** `Adapters.SalesforceBulk20.StrictTransport` is a
+public fixture transport: `stage/2` rows in the test process, pass
+`transport: StrictTransport`, and it answers the adapter's SOQL as an
+org would — the cursor and keyset conditions, simple `WHERE`
+comparisons (`=`, `!=`, `AND`, `OR`) or predicates you register,
+`query` versus `queryAll` (`IsDeleted`/`IsArchived` rows), `ORDER BY`,
+`LIMIT`, field projection, quoted CSV in result pages (`page_size:`) and
+jobs that stay in progress (`polls_before_complete:`). It refuses a query
+of any other shape.
 
 ### The fixture corpus (§8's honest demo input)
 
@@ -748,14 +817,46 @@ Explicitly does NOT resolve ADR 0024 platform-wide.
 
 **The partitioned raw layer**: SourceRecord's table is RANGE-partitioned
 by `fetched_at` (the observation instant — §1.3's period basis),
-monthly, hand-maintained (ash_postgres codegen does not model
-partitioning). A DEFAULT partition catches unsliced months;
-`Retention.ensure_partition!/2` creates an explicit month with its
-per-partition identity exclusion (the identity is enforced WITHIN a
-partition; cross-month overlaps are precluded operationally — periods
+monthly. ash_postgres codegen does not model partitioning, so after the
+codegen migration has created the plain table from the resource, a
+migration of the host's converts it — from the table codegen wrote, no
+hand-copied column list:
+
+```elixir
+defmodule MyApp.Repo.Migrations.PartitionSourceRecords do
+  use Ecto.Migration
+
+  def up do
+    AshDiscreteBusinessEvents.Retention.Migration.partition_by_month(
+      "source_records",
+      months: ["2026-12", "2027-01"]
+    )
+  end
+
+  def down, do: raise(Ecto.MigrationError, "partitioning is not reversed automatically")
+end
+```
+
+A DEFAULT partition catches unsliced months. Every partition, DEFAULT
+included, carries the identity exclusion (the identity is enforced WITHIN
+a partition; cross-month overlaps are precluded operationally — periods
 are `[fetched_at, next observation)` and backdated landings are
-refused). `sim:` — nothing to do with partitions; that's BIZEV-10's
-namespace.
+refused). A table partitioned before DEFAULT carried it gets it with
+`Retention.Migration.default_exclusion/1`.
+
+Keep months ahead of the clock with a function the host schedules (an
+Oban cron worker, say):
+
+```elixir
+AshDiscreteBusinessEvents.Retention.ensure_partitions!(MyApp.Repo, "source_records",
+  months_ahead: 2
+)
+# [%{partition: "source_records_2026_12", created?: false, moved_from_default: 0}, …]
+```
+
+It is idempotent and runs in one transaction. A month whose rows already
+landed in DEFAULT (the schedule lapsed) is still created: its rows move
+out of DEFAULT into it. `Retention.ensure_partition!/2,3` does one month.
 
 **Drop-partition purge** — an explicit, audited operator action:
 

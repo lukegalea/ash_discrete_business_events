@@ -95,13 +95,21 @@ platform through.
   two tests landing the same external id deadlock on the exclusion
   constraint's row locks (the ash:testing deadlock rule).
 - The raw table is RANGE-partitioned by `fetched_at`, monthly (BIZEV-12).
-  ash_postgres codegen does not model partitioning, so the partitioned
-  parent and its DEFAULT partition are a hand-maintained migration in the
-  host (`priv/test_repo/migrations/20261017100000_partition_source_records.exs`
-  is the shape). The identity exclusion is enforced per partition.
-- Create explicit months with `Retention.ensure_partition!/2` — it adds
-  the per-partition identity exclusion. Rows outside any explicit month
-  land in the DEFAULT partition, which `purge_before/3` never drops.
+  ash_postgres codegen does not model partitioning: let codegen create the
+  plain table from the resource, then convert it in a migration of your
+  own with `Retention.Migration.partition_by_month("<table>", months: [...])`
+  — never copy the column list by hand. The identity exclusion is enforced
+  per partition, DEFAULT included (`Retention.Migration.default_exclusion/1`
+  adds it to a table partitioned without it).
+- Schedule `Retention.ensure_partitions!(repo, "<table>", months_ahead: n)`
+  (an Oban cron worker in your app, daily is plenty): it keeps the current
+  month and the next `n` partitioned, each with the identity exclusion,
+  and moves rows that already landed in DEFAULT into their new month.
+  `Retention.ensure_partition!/2,3` does one month. Rows outside any
+  explicit month land in DEFAULT, which `purge_before/3` never drops.
+- After partitioning, a codegen migration that re-creates the primary
+  key or the identity on the parent fails on the partitioned table: edit
+  such a migration by hand.
 
 ## Working with the ledger (BIZEV-4)
 
@@ -152,8 +160,21 @@ platform through.
   sync-run record, and persist the returned `cursor`. Budget exhaustion
   returns `{:error, %Adapters.BudgetExhausted{landed:, cursor:, refused:}}`
   — the job fails visibly and the feed pauses at that cursor.
+- A source-side job still in progress when the adapter's poll limit runs
+  out returns `{:error, %Adapters.JobTimeout{landed:, cursor:, refused:}}`
+  — never a download of an unfinished job. Park the cursor it carries.
+  Bulk 2.0 polls back off exponentially (`:max_polls`, `:poll_backoff`,
+  `:sleep` through `Sync.run/1`'s `:adapter_opts`; inject `sleep:` in
+  tests), and every poll counts against the `rate_budget`.
 - Persist the cursor map exactly as returned; never rebuild it from one
   field. It may carry `Id` as well as `SystemModstamp` (see below).
+- Pass `sync_run:` (your sync-run record's id, a string or an integer)
+  to stamp every version the run lands with
+  `source_metadata["sync_run"]`, and select them with
+  `Sync.landed_versions(source_record, sync_run)` (every version that
+  run landed, superseded ones included; it reads the table directly,
+  outside the resource's policies). Never select a run's versions by
+  `fetched_at`.
 - Tokens come from the configured `Adapters.AuthProvider`; a connection
   id is never an action argument. CI runs adapters against fixture
   transports, never a live org.
@@ -171,10 +192,13 @@ platform through.
   `SystemModstamp > t OR (SystemModstamp = t AND Id > last_id)`, so the
   rest of a tie, however large, comes in the next batch. A batch that is
   not cut landed everything up to its largest stamp, so it resumes
-  strictly after that stamp alone. Every row lands exactly once across
-  resumed runs. The stream's `select` must include `Id` and
-  `SystemModstamp`; a row without them fails the batch before anything
-  lands.
+  from that stamp alone, less the stream's `lookback_seconds` (default
+  300): a row committed late, stamped at or below the largest stamp a
+  job returned, is read by the next run, and the re-read overlap lands
+  as identical no-ops. Set `lookback_seconds` above the source's longest
+  commit delay; never `0` unless the source commits in stamp order. The
+  stream's `select` must include `Id` and `SystemModstamp`; a row without
+  them fails the batch before anything lands.
 - **Datetime cursors are unquoted SOQL literals**, UTC, millisecond
   precision (`SystemModstamp > 2026-01-04T11:31:15.000Z`) — SOQL refuses
   a quoted datetime. A cursor value that is not a datetime is written as
@@ -184,6 +208,20 @@ platform through.
   spliced into the query verbatim: write it in the DSL, never build it
   from user input or runtime values. The `select` itself carries no
   WHERE.
+- **`normalize {M, f, a}` on a stream** rewrites each row before it
+  lands (`apply(M, f, [row | a])` → `{:ok, row}` | `{:error, reason}`).
+  A row it refuses, or answers anything else for, is reported in
+  `refused` (`{:normalize_error, reason}`,
+  `{:invalid_normalize_return, answer}`) and never landed
+  half-normalised; a normaliser that raises fails the run before its
+  batch lands. `Id` and the cursor value are read from the row as
+  fetched; the `region_resolver` sees the normalised row.
+- **Test streams against `Adapters.SalesforceBulk20.StrictTransport`**
+  (`stage/2` rows, `transport: StrictTransport`), never a transport of
+  your own: it answers the adapter's SOQL as an org would (cursor and
+  keyset conditions, `WHERE` comparisons or registered predicates,
+  `query`/`queryAll`, order, `LIMIT`, projection, quoted CSV pages, jobs
+  in progress) and refuses any other query.
 
 ## Region per record
 
@@ -328,8 +366,14 @@ platform through.
   writes only to a target ending in `_digest`.
 - `digest :x_digest, from: "Path", normalize: :email | :phone | :none`
   writes the lowercase hex HMAC-SHA256 of the normalised value (`:email`:
-  trim, lowercase; `:phone`: keep a leading `+`, drop other non-digits).
-  A nil or blank value writes nothing. The secret is a host
+  trim, lowercase; `:phone`: E.164, `+<digits>`, extensions dropped).
+  A nil or blank value writes nothing.
+- A phone number without a leading `+` needs
+  `config :ash_discrete_business_events, :default_country_code, "1"`;
+  without it the number is refused, never guessed. Set the default only
+  when every national number of the source really is from that country.
+  Refusals (no country code, malformed, wrong length) fail the mapping
+  run and never echo the value. The secret is a host
   `{module, function, args}` in
   `config :ash_discrete_business_events, :digest_secret` and nowhere else
   (no `secret:` option; a stored artifact carrying one fails validation —
