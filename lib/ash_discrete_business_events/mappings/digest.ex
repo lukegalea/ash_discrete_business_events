@@ -190,8 +190,8 @@ defmodule AshDiscreteBusinessEvents.Mappings.Digest do
 
   defp invalid_country_code do
     {:error,
-     ":default_country_code must be 1 to 3 digits, written 1, +1 or 1 (an integer) " <>
-       "(no leading zero)"}
+     ":default_country_code must be 1 to 3 digits with no leading zero, written \"1\", " <>
+       "\"+1\" or 1 (an integer)"}
   end
 
   defp refuse_international_prefix(digits, country_code) do
