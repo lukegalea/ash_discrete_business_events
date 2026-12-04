@@ -27,6 +27,12 @@ defmodule AshDiscreteBusinessEvents.Retention do
   `ensure_partitions!/3` is the function hosts schedule: it ensures the
   current month and the next `months_ahead`, each with the identity
   exclusion, and the DEFAULT's exclusion; idempotent, one transaction.
+  It takes a transaction-level advisory lock keyed on the table
+  (`pg_advisory_xact_lock`) before it looks at any month, so two nodes
+  that run the schedule at once serialize: the second waits for the
+  first to commit, then finds the months created. `ensure_partition!`
+  takes the same lock.
+
   `ensure_partition!/3` does one month — and when rows of that month
   already sit in the DEFAULT partition (a month nobody sliced in time)
   it MOVES them into the new partition rather than failing, which is
@@ -140,7 +146,9 @@ defmodule AshDiscreteBusinessEvents.Retention do
   moved_from_default: 0}` — `created?` is whether this call created the
   partition, `moved_from_default` the rows it moved into it out of the
   DEFAULT partition (see `ensure_partition!/3`). The whole call is one
-  transaction: on error nothing is created or moved.
+  transaction: on error nothing is created or moved. It holds a
+  transaction-level advisory lock keyed on the table, so concurrent
+  calls for one table (two cron nodes) run one after the other.
 
   A plain function: schedule it yourself (the moduledoc shows an Oban
   cron worker; Oban is not a dependency of this package).
@@ -564,6 +572,7 @@ defmodule AshDiscreteBusinessEvents.Retention do
     part = month_partition!(table, month)
     parent = qualify(parts, parts.name)
     parent_oid = partitioned_oid!(repo, table, parent)
+    lock_maintenance!(repo, parent_oid)
     child_oid = regclass_oid(repo, part.qualified)
 
     {created?, moved} =
@@ -581,6 +590,32 @@ defmodule AshDiscreteBusinessEvents.Retention do
 
     ensure_exclusion!(repo, part.qualified, part.exclusion)
     %{partition: part.name, created?: created?, moved_from_default: moved}
+  end
+
+  # Two nodes running the schedule at once would both find a month
+  # missing and race to create it (and to move DEFAULT's rows). A
+  # transaction-level advisory lock keyed on the table serializes them:
+  # the second waits for the first's transaction, then finds the month
+  # created. Re-taking it within one transaction (every month of
+  # `ensure_partitions!/3`) only stacks; the commit or rollback releases it.
+  defp lock_maintenance!(repo, parent_oid) do
+    repo.query!("SELECT pg_advisory_xact_lock($1)", [maintenance_lock_key(parent_oid)])
+    :ok
+  end
+
+  @doc false
+  # The advisory lock key of a partitioned table's maintenance: the first
+  # 64 bits of SHA-256 over a fixed namespace and the table's oid, so
+  # every spelling of the table's name takes the same lock.
+  @spec maintenance_lock_key(non_neg_integer()) :: integer()
+  def maintenance_lock_key(table_oid) when is_integer(table_oid) do
+    <<key::signed-64, _rest::binary>> =
+      :crypto.hash(
+        :sha256,
+        "ash_discrete_business_events.partitions:" <> Integer.to_string(table_oid)
+      )
+
+    key
   end
 
   # Creating the month while DEFAULT already holds rows of it: Postgres

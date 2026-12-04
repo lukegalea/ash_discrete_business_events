@@ -42,25 +42,36 @@ defmodule AshDiscreteBusinessEvents.Retention.Migration do
 
   Inside the host's migration transaction, for a plain table `T`:
 
-    1. creates `T_new` with
+    1. checks that `T` exists and is a plain table, then takes
+       `LOCK TABLE T IN ACCESS EXCLUSIVE MODE` before anything reads its
+       rows: without it, a landing committed during the conversion could
+       go into `T` after the copy and be dropped with it. With it, every
+       reader and writer of `T` waits for the migration's transaction to
+       end;
+    2. creates `T_new` with
        `CREATE TABLE … (LIKE T INCLUDING DEFAULTS INCLUDING GENERATED
        INCLUDING IDENTITY INCLUDING STORAGE INCLUDING COMMENTS)
        PARTITION BY RANGE (fetched_at)` — the columns, types, defaults and
        order are whatever the codegen migration produced, read by
        Postgres, so a column added to the resource later is carried too;
-    2. creates the DEFAULT partition `T_default` and a partition
+    3. creates the DEFAULT partition `T_default` and a partition
        `T_YYYY_MM` for each `:months` entry;
-    3. copies every existing row over (an explicit column list read from
+    4. copies every existing row over (an explicit column list read from
        the catalog, generated columns excluded); rows route to their
        month partition, or to DEFAULT;
-    4. adds the primary key
+    5. adds the primary key
        `(id, fetched_at, valid_at WITHOUT OVERLAPS)` — the partition key
        joins the key — and the identity exclusion on DEFAULT and every
        month partition;
-    5. drops `T`, renames `T_new` to `T`, and renames the primary key
+    6. drops `T`, renames `T_new` to `T`, and renames the primary key
        constraint (and its index) to `T_pkey`. The temporary name keeps
        the old table's `T_pkey` and identity index from colliding while
        both tables exist.
+
+  The lock only holds inside a transaction: run it from a migration that
+  keeps Ecto's DDL transaction (no `@disable_ddl_transaction`). Outside a
+  transaction Postgres refuses `LOCK TABLE`, so the conversion fails
+  before it copies anything.
 
   Options:
 
@@ -97,9 +108,10 @@ defmodule AshDiscreteBusinessEvents.Retention.Migration do
       are the host's to recreate on the parent; a foreign key REFERENCING
       the table makes the `DROP TABLE` fail and so aborts the migration
       cleanly.
-    * **It rewrites the table** under an `ACCESS EXCLUSIVE` lock, inside
-      the migration's transaction. Plan it as a maintenance window for a
-      large table; there is no online variant here.
+    * **It rewrites the table** under an `ACCESS EXCLUSIVE` lock, taken
+      first and held to the end of the migration's transaction: reads
+      and writes of the table wait for it. Plan it as a maintenance
+      window for a large table; there is no online variant here.
     * **`down` is the host's to write** (or the migration is
       irreversible): reversing means copying the rows back into a plain
       table and re-adding the codegen constraints, which only the host
@@ -172,6 +184,7 @@ defmodule AshDiscreteBusinessEvents.Retention.Migration do
 
     [
       guard_plain_table_sql(table, old),
+      "LOCK TABLE #{old} IN ACCESS EXCLUSIVE MODE",
       "CREATE TABLE #{new} (LIKE #{old} " <>
         "INCLUDING DEFAULTS INCLUDING GENERATED INCLUDING IDENTITY " <>
         "INCLUDING STORAGE INCLUDING COMMENTS) PARTITION BY RANGE (fetched_at)",

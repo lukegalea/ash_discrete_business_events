@@ -187,6 +187,30 @@ defmodule AshDiscreteBusinessEvents.RetentionPartitionsTest do
         Retention.ensure_partitions!(Repo, "source_records", months_ahead: -1)
       end
     end
+
+    test "concurrent calls for one table serialize on the table's advisory lock" do
+      %{rows: [[oid]]} = Repo.query!("SELECT 'source_records'::regclass::oid")
+      key = Retention.maintenance_lock_key(oid)
+
+      # Another node is mid-run: it holds the table's maintenance lock.
+      other_node = raw_conn()
+      Postgrex.query!(other_node, "SELECT pg_advisory_lock($1)", [key])
+
+      run =
+        Task.async(fn ->
+          Retention.ensure_partitions!(Repo, "source_records",
+            months_ahead: 0,
+            today: @unsliced
+          )
+        end)
+
+      # It waits for the other node before it looks at any month.
+      assert Task.yield(run, 300) == nil
+
+      Postgrex.query!(other_node, "SELECT pg_advisory_unlock($1)", [key])
+
+      assert [%{partition: "source_records_2031_03", created?: true}] = Task.await(run)
+    end
   end
 
   describe "table-name validation" do
@@ -322,6 +346,65 @@ defmodule AshDiscreteBusinessEvents.RetentionPartitionsTest do
         run_sql(Migration.partition_by_month_sql("source_records", []))
       end
     end
+
+    test "a landing during the conversion waits for the lock and is not lost" do
+      table = "lock_probe_#{System.unique_integer([:positive])}"
+      admin = raw_conn()
+
+      on_exit(fn ->
+        cleanup = raw_conn_unlinked()
+        Postgrex.query!(cleanup, ~s(DROP TABLE IF EXISTS "#{table}" CASCADE), [])
+        GenServer.stop(cleanup)
+      end)
+
+      # A committed plain table, visible to other connections.
+      create_codegen_table(table, &Postgrex.query!(admin, &1, []))
+
+      Postgrex.query!(admin, insert_scratch_sql(table, "before", "2031-05-15 12:00:00"), [])
+
+      statements = Migration.partition_by_month_sql(table, months: [])
+      copy_at = Enum.find_index(statements, &(&1 =~ "INSERT INTO"))
+      {through_copy, rest} = Enum.split(statements, copy_at + 1)
+
+      migrator = raw_conn()
+      test_pid = self()
+
+      migration =
+        Task.async(fn ->
+          Postgrex.transaction(migrator, fn conn ->
+            Enum.each(through_copy, &Postgrex.query!(conn, &1, []))
+            send(test_pid, :copied)
+
+            receive do
+              :continue -> Enum.each(rest, &Postgrex.query!(conn, &1, []))
+            end
+          end)
+        end)
+
+      assert_receive :copied, 5_000
+
+      # A landing after the copy: it must wait rather than write into the
+      # table about to be dropped.
+      writer = raw_conn()
+
+      landing =
+        Task.async(fn ->
+          Postgrex.query!(writer, insert_scratch_sql(table, "during", "2031-05-16 12:00:00"), [])
+        end)
+
+      assert Task.yield(landing, 300) == nil
+
+      send(migration.pid, :continue)
+      assert {:ok, :ok} = Task.await(migration)
+      assert %{num_rows: 1} = Task.await(landing)
+
+      # Both rows are in the partitioned table.
+      assert %{rows: [["RANGE (fetched_at)"]]} =
+               Postgrex.query!(admin, "SELECT pg_get_partkeydef('#{table}'::regclass)", [])
+
+      assert %{rows: [["before"], ["during"]]} =
+               Postgrex.query!(admin, "SELECT external_id FROM #{table} ORDER BY external_id", [])
+    end
   end
 
   describe "Retention.Migration.default_exclusion_sql/1" do
@@ -404,11 +487,31 @@ defmodule AshDiscreteBusinessEvents.RetentionPartitionsTest do
   end
 
   defp insert_scratch(external_id, fetched_at) do
-    Repo.query!(
-      "INSERT INTO #{@scratch} (source, stream, external_id, region, residency_tag, raw_payload, fetched_at, valid_at) " <>
-        "VALUES ('salesforce', 'opportunity', '#{external_id}', 'us', 'us', '{\"k\": 1}', '#{fetched_at}', " <>
-        "tstzrange('#{fetched_at}+00', NULL))"
-    )
+    Repo.query!(insert_scratch_sql(@scratch, external_id, fetched_at))
+  end
+
+  defp insert_scratch_sql(table, external_id, fetched_at) do
+    "INSERT INTO #{table} (source, stream, external_id, region, residency_tag, raw_payload, fetched_at, valid_at) " <>
+      "VALUES ('salesforce', 'opportunity', '#{external_id}', 'us', 'us', '{\"k\": 1}', '#{fetched_at}', " <>
+      "tstzrange('#{fetched_at}+00', NULL))"
+  end
+
+  # A connection of its own, outside the sandbox: it sees only committed
+  # tables and takes locks independently of the test's connection.
+  defp raw_conn do
+    start_supervised!(%{
+      id: make_ref(),
+      start: {Postgrex, :start_link, [raw_conn_opts()]}
+    })
+  end
+
+  defp raw_conn_unlinked do
+    {:ok, conn} = Postgrex.start_link(raw_conn_opts())
+    conn
+  end
+
+  defp raw_conn_opts do
+    Repo.config() |> Keyword.take([:hostname, :port, :username, :password, :database])
   end
 
   defp columns(table) do
@@ -427,8 +530,8 @@ defmodule AshDiscreteBusinessEvents.RetentionPartitionsTest do
 
   # The statements of priv/test_repo/migrations/20261009145447_add_source_record.exs,
   # as Ecto renders them, against a scratch table name.
-  defp create_codegen_table(table) do
-    Repo.query!("""
+  defp create_codegen_table(table, query \\ &Repo.query!/1) do
+    query.("""
     CREATE TABLE #{table} (
       id uuid NOT NULL DEFAULT gen_random_uuid(),
       source text NOT NULL,
@@ -444,14 +547,14 @@ defmodule AshDiscreteBusinessEvents.RetentionPartitionsTest do
     )
     """)
 
-    Repo.query!("ALTER TABLE #{table} ADD PRIMARY KEY (id, valid_at WITHOUT OVERLAPS)")
+    query.("ALTER TABLE #{table} ADD PRIMARY KEY (id, valid_at WITHOUT OVERLAPS)")
 
-    Repo.query!("""
+    query.("""
     ALTER TABLE #{table}
       ADD COLUMN recorded_at timestamp(6) NOT NULL DEFAULT (now() AT TIME ZONE 'utc')
     """)
 
-    Repo.query!(
+    query.(
       "ALTER TABLE #{table} ADD CONSTRAINT #{table}_unique_observation_index " <>
         "EXCLUDE USING gist (source WITH =, stream WITH =, external_id WITH =, region WITH =, valid_at WITH &&)"
     )
