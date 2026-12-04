@@ -52,10 +52,9 @@ defmodule AshDiscreteBusinessEvents.SalesforceBulk20QueryAllTest do
           query_all(true)
         end
 
-        # Merges declared: queryAll and MasterRecordId, checked at compile time.
+        # Merges declared: implies queryAll; MasterRecordId checked at compile time.
         stream :account_merges do
           select "SELECT Id, Name, IsDeleted, MasterRecordId, SystemModstamp FROM Account"
-          query_all(true)
           merges(true)
         end
       end
@@ -359,9 +358,9 @@ defmodule AshDiscreteBusinessEvents.SalesforceBulk20QueryAllTest do
   end
 
   describe "a stream declaring `merges true`" do
-    test "compiles with MasterRecordId selected, and lands a merged row as a merge" do
+    test "runs as queryAll without declaring it, and lands a merged row as a merge" do
       stream = Info.stream_of(Info.source(Host.QueryAll, :salesforce), :account_merges)
-      assert stream.merges == true
+      assert {stream.merges, stream.query_all} == {true, false}
 
       id = "001" <> String.pad_leading("#{System.unique_integer([:positive])}", 12, "0")
       survivor = "001" <> String.pad_leading("#{System.unique_integer([:positive])}", 12, "0")
@@ -372,9 +371,24 @@ defmodule AshDiscreteBusinessEvents.SalesforceBulk20QueryAllTest do
       assert {:ok, %{landed: 1}} =
                sync(:account_merges, [merged], ~U[2026-10-01 15:00:00.000000Z])
 
+      assert_received {:job, _soql, :query_all}
       assert [gone] = Observations.history(id, :account_merges)
       assert gone.source_metadata["deleted"] == true
       assert gone.source_metadata["merged_into"] == survivor
+    end
+
+    test "refuses a batch whose rows lack the MasterRecordId key, before anything lands" do
+      id = "001" <> String.pad_leading("#{System.unique_integer([:positive])}", 12, "0")
+
+      # Say the field came back under another casing: a merge would land
+      # as a plain deletion.
+      merged = task_row(id, %{"IsDeleted" => "true", "masterrecordid" => "001X"})
+
+      assert {:error, %RuntimeError{message: message}} =
+               sync(:account_merges, [merged], ~U[2026-10-01 15:00:00.000000Z])
+
+      assert message =~ "declares `merges true` but its rows carry no `MasterRecordId`"
+      assert Observations.history(id, :account_merges) == []
     end
 
     test "whose select omits MasterRecordId fails compilation" do
@@ -401,9 +415,9 @@ defmodule AshDiscreteBusinessEvents.SalesforceBulk20QueryAllTest do
                    end
     end
 
-    test "without query_all fails compilation" do
-      assert_raise Spark.Error.DslError, ~r/`merges true` without `query_all true`/, fn ->
-        defmodule Host.MergesWithoutQueryAll do
+    test "whose select names MasterRecordId in another case fails compilation" do
+      assert_raise Spark.Error.DslError, ~r/omits `MasterRecordId` \(exactly so cased\)/, fn ->
+        defmodule Host.MergesFieldCase do
           use AshDiscreteBusinessEvents, domains: [AshDiscreteBusinessEvents.Fixtures.Domain]
 
           business_events do
@@ -412,7 +426,7 @@ defmodule AshDiscreteBusinessEvents.SalesforceBulk20QueryAllTest do
               region(:us)
 
               stream :account do
-                select "SELECT Id, IsDeleted, MasterRecordId, SystemModstamp FROM Account"
+                select "SELECT Id, IsDeleted, masterRecordId, SystemModstamp FROM Account"
                 merges(true)
               end
             end
@@ -442,19 +456,21 @@ defmodule AshDiscreteBusinessEvents.SalesforceBulk20QueryAllTest do
       end
     end
 
-    test "Bulk 2.0 reads the select's field list, case-insensitively; without the flag, no check" do
-      merges = %Source.Stream{name: :account, query_all: true, merges: true}
+    test "Bulk 2.0 reads the select's field list, exactly cased; without the flag, no check" do
+      merges = %Source.Stream{name: :account, merges: true}
 
       for select <- [
             "SELECT Id, IsDeleted, MasterRecordId, SystemModstamp FROM Account",
-            "SELECT Id,masterrecordid,SystemModstamp FROM Account",
-            "select Id, IsDeleted,\n  MASTERRECORDID\nfrom Account"
+            "SELECT Id,MasterRecordId,SystemModstamp FROM Account",
+            "select Id, IsDeleted,\n  MasterRecordId\nfrom Account"
           ] do
         assert SalesforceBulk20.stream_problems(%{merges | select: select}) == [], select
       end
 
       for select <- [
             "SELECT Id, IsDeleted, SystemModstamp FROM Account",
+            "SELECT Id,masterrecordid,SystemModstamp FROM Account",
+            "SELECT Id, MASTERRECORDID, SystemModstamp FROM Account",
             "SELECT Id, MasterRecordIdX, SystemModstamp FROM Account",
             "SELECT Id, Master.MasterRecordId FROM Account"
           ] do

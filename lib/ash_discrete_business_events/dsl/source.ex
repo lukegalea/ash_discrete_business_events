@@ -12,9 +12,10 @@ defmodule AshDiscreteBusinessEvents.Dsl.Source do
   and the streams this source serves. Execution lives in the job
   templates (BIZEV-6/7).
 
-  A stream may declare its own `regions` and `region_resolver`; the
-  stream's setting wins over the source's (`region_resolver/2`,
-  `allowed_regions/2`).
+  A stream may declare its own `region_resolver`, which wins over the
+  source's (`region_resolver/2`). `regions` belong to the source alone:
+  a stream's resolver narrows its own answers, and admission checks
+  every answer against the source's list (`allowed_regions/2`).
   """
 
   alias AshDiscreteBusinessEvents.Dsl.Source.Stream
@@ -55,13 +56,21 @@ defmodule AshDiscreteBusinessEvents.Dsl.Source do
 
   @doc """
   The regions a record of `stream` may be admitted into: the source's
-  `region` plus the stream's `regions` when it declares them, otherwise
-  the source's `regions`.
+  `region` plus its `regions`, whichever resolver applies. A stream's
+  resolver narrows its own answers; admission checks each against this
+  list.
   """
   @spec allowed_regions(t(), Stream.t()) :: [atom()]
-  def allowed_regions(%__MODULE__{region: region, regions: regions}, %Stream{regions: nil}),
-    do: Enum.uniq([region | regions])
+  def allowed_regions(%__MODULE__{} = source, %Stream{}), do: source_regions(source)
 
-  def allowed_regions(%__MODULE__{region: region}, %Stream{regions: regions}),
+  @doc """
+  The regions a record of this source may be admitted into: `region`
+  plus the declared `regions`.
+  """
+  @deprecated "Use allowed_regions/2, which answers for one stream"
+  @spec allowed_regions(t()) :: [atom()]
+  def allowed_regions(%__MODULE__{} = source), do: source_regions(source)
+
+  defp source_regions(%__MODULE__{region: region, regions: regions}),
     do: Enum.uniq([region | regions])
 end

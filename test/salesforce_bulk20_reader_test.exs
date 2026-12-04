@@ -15,9 +15,11 @@ defmodule AshDiscreteBusinessEvents.SalesforceBulk20ReaderTest do
     * a stream's static `where` is ANDed with the cursor condition;
     * a source's `region_resolver` admits each row into its own region,
       and refuses and reports a row it cannot place;
-    * a stream's own `region_resolver` and `regions` win over the
-      source's, and decide that stream alone;
-    * a stream's `initial_window` bounds its first sync only.
+    * a stream's own `region_resolver` wins over the source's and decides
+      that stream alone, admitted against the source's `regions`;
+    * a run-wide `:region` must be one the stream may land in;
+    * a stream's `initial_window` bounds its first sync only, and a run
+      can lift it (`initial_window: false`).
   """
 
   use ExUnit.Case, async: true
@@ -81,6 +83,12 @@ defmodule AshDiscreteBusinessEvents.SalesforceBulk20ReaderTest do
           where "StageName = 'Closed Won'"
           initial_window("CreatedDate = LAST_N_DAYS:730")
         end
+
+        stream :reader_windowed_all do
+          select "SELECT Id, Name, CreatedDate, IsDeleted, SystemModstamp FROM Account"
+          query_all(true)
+          initial_window("CreatedDate = LAST_N_DAYS:730")
+        end
       end
 
       source :salesforce_regional do
@@ -99,10 +107,10 @@ defmodule AshDiscreteBusinessEvents.SalesforceBulk20ReaderTest do
           select "SELECT Id, Name, BillingCountry, SystemModstamp FROM Account"
         end
 
-        # The stream's resolver and regions win over the source's.
+        # The stream's resolver wins over the source's; its answers are
+        # admitted against the source's regions.
         stream :reader_regional_override do
           select "SELECT Id, Name, BillingCountry, SystemModstamp FROM Account"
-          regions([:eu])
 
           region_resolver(
             {AshDiscreteBusinessEvents.SalesforceBulk20ReaderTest.Residency, :by_country,
@@ -117,10 +125,10 @@ defmodule AshDiscreteBusinessEvents.SalesforceBulk20ReaderTest do
         auth(:nango, provider: "salesforce")
         cursor(:system_modstamp)
         region(:us)
+        regions([:ca])
 
         stream :reader_mixed_account do
           select "SELECT Id, Name, BillingCountry, SystemModstamp FROM Account"
-          regions([:ca])
 
           region_resolver(
             {AshDiscreteBusinessEvents.SalesforceBulk20ReaderTest.Residency, :by_country,
@@ -579,6 +587,32 @@ defmodule AshDiscreteBusinessEvents.SalesforceBulk20ReaderTest do
       end
     end
 
+    test "without a resolver, a run-wide :region outside the allowed regions is refused" do
+      prefix = id_prefix()
+      StrictTransport.stage([row(prefix, 0, 0)])
+
+      assert {:error, %ArgumentError{message: message}} =
+               sync(:salesforce, :reader_account, region: :ca, residency_tag: "ca")
+
+      assert message =~ "`:region` :ca is not one of stream :reader_account's allowed regions"
+      assert Observations.history(prefix <> "000", :reader_account) == []
+
+      # One of them is accepted, the source's own region as any other.
+      assert {:ok, %{landed: 1}} = sync(:salesforce, :reader_account, region: :us)
+    end
+
+    test "allowed_regions/1 still answers for the source (deprecated)" do
+      deprecated = :allowed_regions
+
+      assert apply(Source, deprecated, [Info.source(Host.Reader, :salesforce_regional)]) == [
+               :us,
+               :ca
+             ]
+
+      assert apply(Source, deprecated, [Info.source(Host.Reader, :salesforce)]) == [:us]
+      assert List.keymember?(Source.__info__(:deprecated), {:allowed_regions, 1}, 0)
+    end
+
     test "without a resolver, every row lands in the source's region (today's behaviour)" do
       prefix = id_prefix()
       StrictTransport.stage([row(prefix, 0, 0), row(prefix, 1, 1)])
@@ -617,11 +651,13 @@ defmodule AshDiscreteBusinessEvents.SalesforceBulk20ReaderTest do
       contact = Info.stream_of(source, :reader_mixed_contact)
 
       assert source.region_resolver == nil
-      assert source.regions == []
+      assert source.regions == [:ca]
       assert {Residency, :by_country, [_table]} = Source.region_resolver(source, account)
-      assert Source.allowed_regions(source, account) == [:us, :ca]
       assert Source.region_resolver(source, contact) == nil
-      assert Source.allowed_regions(source, contact) == [:us]
+
+      # Admission is the source's list, whichever stream asks.
+      assert Source.allowed_regions(source, account) == [:us, :ca]
+      assert Source.allowed_regions(source, contact) == [:us, :ca]
     end
 
     test "decides its rows' regions and refuses, and reports, the rest" do
@@ -681,18 +717,18 @@ defmodule AshDiscreteBusinessEvents.SalesforceBulk20ReaderTest do
                sync(:salesforce_mixed, :reader_mixed_contact, region: :us, residency_tag: "us")
     end
 
-    test "wins over the source's resolver and regions" do
+    test "wins over the source's resolver; its answers are admitted against the source's regions" do
       source = Info.source(Host.Reader, :salesforce_regional)
       override = Info.stream_of(source, :reader_regional_override)
-      assert Source.allowed_regions(source, override) == [:us, :eu]
+      assert Source.allowed_regions(source, override) == [:us, :ca]
 
       prefix = id_prefix()
 
       StrictTransport.stage([
         # the source's table knows US; the stream's does not
         row(prefix, 0, 0, %{"BillingCountry" => "US"}),
-        # the source allows :ca; the stream's `regions` replace the source's
         row(prefix, 1, 1, %{"BillingCountry" => "CA"}),
+        # the stream's resolver answers :eu, which the source does not allow
         row(prefix, 2, 2, %{"BillingCountry" => "FR"})
       ])
 
@@ -704,37 +740,14 @@ defmodule AshDiscreteBusinessEvents.SalesforceBulk20ReaderTest do
                  external_id: prefix <> "000",
                  reason: {:resolver_error, {:unknown_country, "US"}}
                },
-               %{external_id: prefix <> "001", reason: {:region_not_allowed, :ca}}
+               %{external_id: prefix <> "002", reason: {:region_not_allowed, :eu}}
              ]
 
-      assert [eu] = Observations.history(prefix <> "002", :reader_regional_override)
-      assert {eu.region, eu.residency_tag} == {:eu, "eu"}
+      assert [ca] = Observations.history(prefix <> "001", :reader_regional_override)
+      assert {ca.region, ca.residency_tag} == {:ca, "ca"}
     end
 
-    test "a stream's regions without any resolver fail compilation" do
-      assert_raise Spark.Error.DslError,
-                   ~r/stream :orphan declares `regions` without a `region_resolver`/,
-                   fn ->
-                     defmodule Host.StreamRegionsWithoutResolver do
-                       use AshDiscreteBusinessEvents,
-                         domains: [AshDiscreteBusinessEvents.Fixtures.Domain]
-
-                       business_events do
-                         source :salesforce do
-                           adapter(AshDiscreteBusinessEvents.Adapters.SalesforceBulk20)
-                           region(:us)
-
-                           stream :orphan do
-                             select "SELECT Id, SystemModstamp FROM Account"
-                             regions([:ca])
-                           end
-                         end
-                       end
-                     end
-                   end
-    end
-
-    test "the source's regions serve a stream resolver that declares none of its own" do
+    test "the source's regions serve a stream's resolver" do
       defmodule Host.SourceRegionsStreamResolver do
         use AshDiscreteBusinessEvents, domains: [AshDiscreteBusinessEvents.Fixtures.Domain]
 
@@ -764,33 +777,6 @@ defmodule AshDiscreteBusinessEvents.SalesforceBulk20ReaderTest do
       assert Source.allowed_regions(source, Info.stream_of(source, :account)) == [:us, :ca]
       assert Source.region_resolver(source, Info.stream_of(source, :contact)) == nil
     end
-
-    test "the source's regions that no resolver can use fail compilation" do
-      assert_raise Spark.Error.DslError, ~r/`regions` without a `region_resolver`/, fn ->
-        defmodule Host.SourceRegionsUnused do
-          use AshDiscreteBusinessEvents, domains: [AshDiscreteBusinessEvents.Fixtures.Domain]
-
-          business_events do
-            source :salesforce do
-              adapter(AshDiscreteBusinessEvents.Adapters.SalesforceBulk20)
-              region(:us)
-              regions([:ca])
-
-              # declares its own regions, so the source's serve nothing
-              stream :account do
-                select "SELECT Id, BillingCountry, SystemModstamp FROM Account"
-                regions([:eu])
-
-                region_resolver(
-                  {AshDiscreteBusinessEvents.SalesforceBulk20ReaderTest.Residency, :by_country,
-                   [%{"FR" => :eu}]}
-                )
-              end
-            end
-          end
-        end
-      end
-    end
   end
 
   # ── 7. the first sync's window ────────────────────────────────────────
@@ -809,7 +795,7 @@ defmodule AshDiscreteBusinessEvents.SalesforceBulk20ReaderTest do
           "WHERE (CreatedDate = LAST_N_DAYS:730) ORDER BY SystemModstamp, Id"
 
       assert soql_for(:reader_windowed, nil) == windowed
-      # a first sync whose window held nothing returns a cursor without a position
+      # a cursor without a position is no position
       assert soql_for(:reader_windowed, %{}) == windowed
 
       assert soql_for(:reader_won_windowed, nil) ==
@@ -878,6 +864,93 @@ defmodule AshDiscreteBusinessEvents.SalesforceBulk20ReaderTest do
 
       assert {:ok, %{landed: 1}} = sync(:salesforce, :reader_windowed, cursor: caught_up)
       assert Enum.filter(0..8, landed) == [0, 1, 2, 4, 6, 8]
+    end
+
+    test "a backfill the window matches nothing of still returns a position" do
+      prefix = id_prefix()
+      old = %{"CreatedDate" => "2019-06-01T00:00:00.000Z"}
+      conditions = %{@window => &(&1["CreatedDate"] >= "2024")}
+      StrictTransport.stage([row(prefix, 0, 0, old)], conditions: conditions)
+
+      before = DateTime.utc_now()
+
+      assert {:ok, %{landed: 0, cursor: %{"SystemModstamp" => position} = cursor}} =
+               sync(:salesforce, :reader_windowed, [])
+
+      finished = DateTime.utc_now()
+      assert map_size(cursor) == 1
+
+      # The query's start, less the 300 s lookback, as a millisecond literal.
+      {:ok, at, 0} = DateTime.from_iso8601(position)
+      floor = before |> DateTime.add(-300) |> DateTime.truncate(:millisecond)
+      assert DateTime.compare(at, floor) != :lt
+      assert DateTime.compare(at, DateTime.add(finished, -300)) != :gt
+
+      # So the next sync is incremental and unwindowed, not a first sync again.
+      assert soql_for(:reader_windowed, cursor) ==
+               "SELECT Id, Name, CreatedDate, SystemModstamp FROM Account " <>
+                 "WHERE (SystemModstamp > #{position}) ORDER BY SystemModstamp, Id"
+    end
+
+    test "a nil-cursor re-sync is windowed; `initial_window: false` repairs what it misses" do
+      prefix = id_prefix()
+      recent = %{"CreatedDate" => "2025-06-01T00:00:00.000Z", "IsDeleted" => "false"}
+      old = %{"CreatedDate" => "2019-06-01T00:00:00.000Z", "IsDeleted" => "false"}
+      conditions = %{@window => &(&1["CreatedDate"] >= "2024")}
+      rows = [row(prefix, 0, 0, recent), row(prefix, 1, 10, old)]
+      StrictTransport.stage(rows, conditions: conditions)
+
+      # An unwindowed run: its cut batch's cursor is not marked, so the
+      # run that resumes it is unwindowed too and lands the old record.
+      assert {:ok, %{landed: 1, cursor: cursor}} =
+               sync(:salesforce, :reader_windowed_all,
+                 initial_window: false,
+                 limit: 1,
+                 max_batches: 1
+               )
+
+      assert cursor == %{"SystemModstamp" => stamp(0), "Id" => prefix <> "000"}
+      assert {:ok, %{landed: 1}} = sync(:salesforce, :reader_windowed_all, cursor: cursor)
+
+      # The old record is deleted at the source.
+      deleted = row(prefix, 1, 20, %{old | "IsDeleted" => "true"})
+      StrictTransport.stage([hd(rows), deleted], conditions: conditions)
+      later = [fetched_at: ~U[2026-03-03 08:00:00.000000Z]]
+
+      # A re-sync from nil is windowed: the deletion is not seen.
+      assert {:ok, %{landed: 0}} = sync(:salesforce, :reader_windowed_all, later)
+      assert [live] = Observations.history(prefix <> "001", :reader_windowed_all)
+      refute Map.has_key?(live.source_metadata, "deleted")
+
+      # A repair re-sync sees it.
+      assert {:ok, %{landed: 1}} =
+               sync(:salesforce, :reader_windowed_all, [initial_window: false] ++ later)
+
+      assert [_live, gone] = Observations.history(prefix <> "001", :reader_windowed_all)
+      assert gone.source_metadata["deleted"] == true
+    end
+
+    test "on an adapter that does not support it fails compilation" do
+      assert_raise Spark.Error.DslError,
+                   ~r/stream :account declares `initial_window`, but adapter .*StubAdapter does not support it/,
+                   fn ->
+                     defmodule Host.WindowWithoutAdapterSupport do
+                       use AshDiscreteBusinessEvents,
+                         domains: [AshDiscreteBusinessEvents.Fixtures.Domain]
+
+                       business_events do
+                         source :stub do
+                           adapter(AshDiscreteBusinessEvents.Fixtures.StubAdapter)
+                           region(:us)
+
+                           stream :account do
+                             select "SELECT Id, CreatedDate, SystemModstamp FROM Account"
+                             initial_window("CreatedDate = LAST_N_DAYS:730")
+                           end
+                         end
+                       end
+                     end
+                   end
     end
   end
 end

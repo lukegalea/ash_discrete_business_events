@@ -23,13 +23,22 @@ defmodule AshDiscreteBusinessEvents.Adapters.Sync do
     * `:source_record` — the host's SourceRecord resource.
     * `:cursor` — the resume water mark (a map keyed by the adapter's
       cursor field); `nil` syncs from the beginning (a fresh stream or a
-      deliberate full re-sync).
+      deliberate full re-sync). A stream's `initial_window` applies to a
+      `nil` cursor too, so such a re-sync does not see records outside
+      the window: a record that had already landed and was deleted since
+      keeps its last landed version. Pass `initial_window: false` for a
+      repair re-sync that must see them.
+    * `:initial_window` — `false` to ignore the stream's
+      `initial_window` for this run (handed to the adapter's
+      `fetch_batch/5`); default `true`.
     * `:fetched_at` — the observation instant stamped on landed records;
       defaults to now (the corpus import passes each run's manifest
       instant for determinism).
     * `:region`, `:residency_tag` — the admission target (default the
-      source's region; tag defaults to the region's name). A stream with
-      a `region_resolver` (its own or its source's) takes neither: each
+      source's region; tag defaults to the region's name). `:region`
+      must be one of the stream's allowed regions
+      (`Dsl.Source.allowed_regions/2`). A stream with a
+      `region_resolver` (its own or its source's) takes neither: each
       record's region is its own.
     * `:lineage_job` — a `Lineage.job/2` descriptor; `nil` (tests) skips
       lineage emission.
@@ -73,16 +82,15 @@ defmodule AshDiscreteBusinessEvents.Adapters.Sync do
   stream's own, or else its source's) has each record's region resolved
   before any of its batch lands:
   `apply(module, function, [raw_row | args])` returns `{:ok, region}`,
-  admitted when the region is the source's `region` or one of the
-  stream's allowed regions (its own `regions`, or else the source's),
-  landing with that region and its name as the residency tag; or
-  `{:error, reason}`. A row whose resolver errors, returns
-  anything else, or names a region the stream does not allow is
-  REFUSED: it does not land, under its region or any default, and the
-  summary reports it. The cursor still moves past it — a refused row is
-  the host's to act on (fix the data or the resolver, then resync from
-  an earlier cursor), not a stall for every later row. A resolver that
-  raises fails the run before the batch lands anything.
+  admitted when the region is the source's `region` or one of its
+  `regions` (whichever resolver answered), landing with that region and
+  its name as the residency tag; or `{:error, reason}`. A row whose
+  resolver errors, returns anything else, or names a region the source
+  does not allow is REFUSED: it does not land, under its region or any
+  default, and the summary reports it. The cursor still moves past it —
+  a refused row is the host's to act on (fix the data or the resolver,
+  then resync from an earlier cursor), not a stall for every later row.
+  A resolver that raises fails the run before the batch lands anything.
 
   ## The versions a run landed
 
@@ -195,7 +203,8 @@ defmodule AshDiscreteBusinessEvents.Adapters.Sync do
     cursor = Keyword.get(opts, :cursor)
     max_batches = Keyword.get(opts, :max_batches, @default_max_batches)
     resolver = Source.region_resolver(source, stream)
-    refuse_run_wide_region(stream, resolver, opts)
+    allowed_regions = Source.allowed_regions(source, stream)
+    check_run_wide_region!(stream, resolver, allowed_regions, opts)
     sync_run = sync_run!(opts)
     region = Keyword.get(opts, :region, source.region)
     residency_tag = Keyword.get(opts, :residency_tag, to_string(region))
@@ -216,7 +225,8 @@ defmodule AshDiscreteBusinessEvents.Adapters.Sync do
         Code.ensure_loaded?(adapter) and function_exported?(adapter, :merged_into, 2),
       sync_run: sync_run,
       adapter_opts: Keyword.get(opts, :adapter_opts, []),
-      allowed_regions: Source.allowed_regions(source, stream),
+      initial_window: initial_window!(opts),
+      allowed_regions: allowed_regions,
       fetched_at: fetched_at,
       limit: Keyword.get(opts, :limit),
       transport: Keyword.get(opts, :transport),
@@ -239,7 +249,12 @@ defmodule AshDiscreteBusinessEvents.Adapters.Sync do
 
   defp run_batches(state, remaining) do
     batch_opts =
-      [limit: state.limit, api_calls_used: state.api_calls_used, transport: state.transport]
+      [
+        limit: state.limit,
+        api_calls_used: state.api_calls_used,
+        transport: state.transport,
+        initial_window: state.initial_window
+      ]
       |> Enum.reject(fn {_k, v} -> is_nil(v) end)
       |> Keyword.merge(state.adapter_opts)
 
@@ -288,17 +303,34 @@ defmodule AshDiscreteBusinessEvents.Adapters.Sync do
     end
   end
 
-  # A run-wide region would contradict the per-record one.
-  defp refuse_run_wide_region(_stream, nil = _resolver, _opts), do: :ok
+  # A run-wide region would contradict the per-record one, and must be a
+  # region the stream may land in.
+  defp check_run_wide_region!(stream, resolver, allowed_regions, opts) do
+    cond do
+      resolver != nil and
+          (Keyword.has_key?(opts, :region) or Keyword.has_key?(opts, :residency_tag)) ->
+        raise ArgumentError,
+              "stream #{inspect(stream.name)} resolves each record's region (region_resolver); " <>
+                "`:region` and `:residency_tag` cannot set one for the whole run"
 
-  defp refuse_run_wide_region(stream, _resolver, opts) do
-    if Keyword.has_key?(opts, :region) or Keyword.has_key?(opts, :residency_tag) do
-      raise ArgumentError,
-            "stream #{inspect(stream.name)} resolves each record's region (region_resolver); " <>
-              "`:region` and `:residency_tag` cannot set one for the whole run"
+      Keyword.has_key?(opts, :region) and opts[:region] not in allowed_regions ->
+        raise ArgumentError,
+              "`:region` #{inspect(opts[:region])} is not one of stream " <>
+                "#{inspect(stream.name)}'s allowed regions #{inspect(allowed_regions)}"
+
+      true ->
+        :ok
     end
+  end
 
-    :ok
+  defp initial_window!(opts) do
+    case Keyword.get(opts, :initial_window, true) do
+      window when is_boolean(window) ->
+        window
+
+      other ->
+        raise ArgumentError, "`:initial_window` must be a boolean; got #{inspect(other)}"
+    end
   end
 
   # Records land through the LAND action — the typed boundary where

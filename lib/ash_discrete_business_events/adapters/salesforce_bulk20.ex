@@ -38,9 +38,19 @@ defmodule AshDiscreteBusinessEvents.Adapters.SalesforceBulk20 do
   cut batch does, with `"initial_window" => true` in its cursor, so the
   rest of the backfill (the next batch, or the next run when the run
   stopped there) stays windowed. The first batch that catches up drops
-  it: from then on the query is the cursor condition alone, and a
-  record the window left out lands as soon as it changes. Persist the
-  cursor as returned.
+  it, and always returns a position: when the window matched nothing,
+  `%{"SystemModstamp" => <the query's start, less lookback_seconds>}`.
+  From then on the query is the cursor condition alone, and a record the
+  window left out lands as soon as it changes. Persist the cursor as
+  returned.
+
+  A re-sync from a `nil` cursor is windowed again, so it does not see
+  records outside the window: one that had already landed and was
+  deleted since (or changed while the stream was not syncing) keeps its
+  last landed version. A repair re-sync that must see every record
+  passes `initial_window: false` (`Adapters.Sync.run/1` hands it to
+  `fetch_batch/5`): the window is not applied, and the cursor it
+  returns is never marked.
 
   A permanent `where` relative to the clock is no substitute: it slides
   with every run, so a record that ages out of it is never read again
@@ -90,8 +100,8 @@ defmodule AshDiscreteBusinessEvents.Adapters.SalesforceBulk20 do
 
   A plain `query` returns neither deleted rows nor archived activity
   records (a plain query of archived Tasks misses almost all of them). A
-  stream declared `query_all true` runs its job as Bulk 2.0 `queryAll`
-  instead; the default stays `query`.
+  stream declared `query_all true` (or `merges true`, which implies it)
+  runs its job as Bulk 2.0 `queryAll` instead; the default stays `query`.
 
   A row the source reports as deleted is a row like any other: it lands
   through `land` as a NEW VERSION of its source record (a deleted row's
@@ -119,9 +129,12 @@ defmodule AshDiscreteBusinessEvents.Adapters.SalesforceBulk20 do
 
   A merged-away row whose `MasterRecordId` is not selected lands as a
   plain deletion. Whether an object can merge is the host's call, so the
-  check is opt-in: a stream declaring `merges true` whose `select` omits
-  `MasterRecordId` fails the host's compilation (`stream_problems/1`).
-  A stream without the flag is not checked.
+  check is opt-in: a stream declaring `merges true` runs as `queryAll`
+  (as if it declared `query_all true`), fails the host's compilation
+  when its `select` does not name `MasterRecordId` exactly so cased
+  (`stream_problems/1`; `merged_into/2` reads that key), and refuses a
+  batch whose rows lack the `MasterRecordId` key before it lands. A
+  stream without the flag is not checked.
 
   ## Polling the job
 
@@ -195,6 +208,10 @@ defmodule AshDiscreteBusinessEvents.Adapters.SalesforceBulk20 do
   @impl true
   def api_calls_per_batch, do: @calls_per_batch
 
+  @doc "The adapter applies a stream's `initial_window` (see \"The first sync's window\")."
+  @impl true
+  def supports_initial_window?, do: true
+
   @doc """
   Whether the source reports `record` as deleted: its `IsDeleted` is
   `"true"` (any case, as the CSV result carries it) or `true`. The sync
@@ -229,8 +246,9 @@ defmodule AshDiscreteBusinessEvents.Adapters.SalesforceBulk20 do
 
   @doc """
   The stream declaration's problems for this adapter: a stream declaring
-  `merges true` must select `MasterRecordId` (otherwise a merged-away
-  row would land as a plain deletion). Other streams have none.
+  `merges true` must select `MasterRecordId`, exactly so cased
+  (`merged_into/2` reads that key, and a merged-away row without it
+  would land as a plain deletion). Other streams have none.
   """
   @impl true
   def stream_problems(%{merges: true} = stream) do
@@ -238,32 +256,25 @@ defmodule AshDiscreteBusinessEvents.Adapters.SalesforceBulk20 do
       []
     else
       [
-        "declares `merges true` but its `select` omits `#{@merged_field}`: a merged-away " <>
-          "row would land as a plain deletion. Add `#{@merged_field}` to the `select`."
+        "declares `merges true` but its `select` omits `#{@merged_field}` (exactly so " <>
+          "cased): a merged-away row would land as a plain deletion. Add " <>
+          "`#{@merged_field}` to the `select`."
       ]
     end
   end
 
   def stream_problems(_stream), do: []
 
-  # The field names of a `SELECT … FROM …`, as written. SOQL field names
-  # are case-insensitive, so the match is too.
+  # The field names of a `SELECT … FROM …`, as written: the result rows
+  # are keyed by them, so the match is exact.
   defp selected_fields(select) when is_binary(select) do
     case Regex.run(~r/\A\s*SELECT\s+(.+?)\s+FROM\s/is, select, capture: :all_but_first) do
-      [fields] -> fields |> String.split(",") |> Enum.map(&canonical_field/1)
+      [fields] -> fields |> String.split(",") |> Enum.map(&String.trim/1)
       nil -> []
     end
   end
 
   defp selected_fields(_select), do: []
-
-  defp canonical_field(field) do
-    trimmed = String.trim(field)
-
-    if String.downcase(trimmed) == String.downcase(@merged_field),
-      do: @merged_field,
-      else: trimmed
-  end
 
   @doc """
   One query job for `stream` after `cursor`: create, poll until complete,
@@ -276,10 +287,11 @@ defmodule AshDiscreteBusinessEvents.Adapters.SalesforceBulk20 do
       `transport/0`).
     * `:max_polls` — polls before the job is a `:job_timeout` (default
       #{@max_polls}).
-    * `:poll_backoff` — `{initial_ms, max_ms}`, the capped exponential
-      wait between polls (default `#{inspect(@poll_backoff)}`).
     * `:sleep` — how to wait, `(milliseconds -> any)` (default
       `Process.sleep/1`).
+    * `:initial_window` — `false` to ignore the stream's
+      `initial_window` (a repair re-sync; see "The first sync's
+      window"). Default `true`.
 
   Returns `{:error, :job_timeout}` when the job is still in progress
   after `:max_polls` polls, and `{:error, %BudgetExhausted{}}` when the
@@ -293,9 +305,10 @@ defmodule AshDiscreteBusinessEvents.Adapters.SalesforceBulk20 do
     limit = Keyword.get(opts, :limit)
     budget = budget(source)
 
-    windowed? = initial_window?(stream, cursor)
+    windowed? = Keyword.get(opts, :initial_window, true) and initial_window?(stream, cursor)
     soql = soql(stream, cursor, limit, windowed?)
     opts = Keyword.put(opts, :operation, operation(stream))
+    started_at = DateTime.utc_now()
 
     # Every call is budgeted before it is made: the create, each poll,
     # the download (PK-chunked downloads spend extra retrieves — accounted
@@ -309,13 +322,13 @@ defmodule AshDiscreteBusinessEvents.Adapters.SalesforceBulk20 do
            transport.download_results(conn, job_id, opts),
          records = maybe_limit(records, limit),
          :ok <- check_cursor_fields(stream, records),
-         :ok <- check_deletion_flag(stream, records) do
+         :ok <- check_flag_fields(stream, records) do
       complete? = complete?(records, limit)
 
       next_cursor =
         records
         |> next_cursor(cursor, complete?, lookback(stream))
-        |> mark_window(windowed? and not complete?)
+        |> window_cursor(stream, windowed?, complete?, started_at)
 
       {:ok,
        %{
@@ -337,37 +350,70 @@ defmodule AshDiscreteBusinessEvents.Adapters.SalesforceBulk20 do
   # or while its cursor is a backfill batch's keyset cursor marked as
   # windowed. A batch that catches up returns an unmarked cursor.
   defp initial_window?(stream, cursor) do
-    case {window_condition(stream), cursor} do
-      {nil, _cursor} -> false
-      {_window, %{@window_marker => true}} -> true
-      {_window, %{@cursor_field => value}} when not is_nil(value) -> false
-      {_window, _no_position} -> true
+    cond do
+      window_condition(stream) == nil -> false
+      match?(%{@window_marker => true}, cursor) -> true
+      true -> not position?(cursor)
     end
   end
 
-  defp mark_window(cursor, true), do: Map.put(cursor, @window_marker, true)
-  defp mark_window(cursor, false), do: cursor
+  defp position?(%{@cursor_field => value}), do: not is_nil(value)
+  defp position?(_cursor), do: false
+
+  # For a stream with an `initial_window`: a cut windowed batch marks its
+  # keyset cursor, so the rest of the backfill stays windowed; a batch
+  # that caught up always returns a position, or every later sync would
+  # be windowed again. An empty one (the window matched nothing) resumes
+  # from the query's start less the lookback: every row stamped before
+  # it was in the query's reach.
+  defp window_cursor(cursor, stream, windowed?, complete?, started_at) do
+    cond do
+      window_condition(stream) == nil -> cursor
+      not complete? and windowed? -> Map.put(cursor, @window_marker, true)
+      not complete? or position?(cursor) -> cursor
+      true -> %{@cursor_field => reach_back(datetime_literal(started_at), lookback(stream))}
+    end
+  end
 
   # The Bulk 2.0 job operation for the stream — `queryAll` also returns
-  # deleted and archived rows. The transport receives it as the
-  # `:operation` option (`:query` | `:query_all`).
+  # deleted and archived rows; a merged-away row is a deleted row, so
+  # `merges` implies it. The transport receives it as the `:operation`
+  # option (`:query` | `:query_all`).
   defp operation(%{query_all: true}), do: :query_all
+  defp operation(%{merges: true}), do: :query_all
   defp operation(_stream), do: :query
 
-  defp check_deletion_flag(%{query_all: true} = stream, records) do
-    case Enum.find(records, &(not Map.has_key?(&1, @deleted_field))) do
+  # The fields the deletion and merge markers are read from: a queryAll
+  # row without `IsDeleted` would land looking live, and a merging
+  # stream's row without `MasterRecordId` would land a merge as a plain
+  # deletion. Either refuses the batch before anything lands.
+  defp check_flag_fields(stream, records) do
+    with :ok <-
+           require_field(stream, records, @deleted_field, operation(stream) == :query_all,
+             as: "runs as queryAll",
+             risk: "a deleted row would land looking live"
+           ) do
+      require_field(stream, records, @merged_field, match?(%{merges: true}, stream),
+        as: "declares `merges true`",
+        risk: "a merged-away row would land as a plain deletion"
+      )
+    end
+  end
+
+  defp require_field(_stream, _records, _field, false = _required?, _why), do: :ok
+
+  defp require_field(stream, records, field, true = _required?, why) do
+    case Enum.find(records, &(not Map.has_key?(&1, field))) do
       nil ->
         :ok
 
       row ->
         {:error,
-         "stream #{inspect(stream.name)} runs as queryAll but its rows carry no " <>
-           "`#{@deleted_field}` (row #{inspect(Map.get(row, "Id"))}): a deleted row would land " <>
-           "looking live. Add `#{@deleted_field}` to the stream's `select`."}
+         "stream #{inspect(stream.name)} #{why[:as]} but its rows carry no " <>
+           "`#{field}` (row #{inspect(Map.get(row, @id_field))}): #{why[:risk]}. " <>
+           "Add `#{field}` to the stream's `select`."}
     end
   end
-
-  defp check_deletion_flag(_stream, _records), do: :ok
 
   # The cursor is computed from every row's SystemModstamp and Id: a row
   # without them could never be resumed past honestly.
