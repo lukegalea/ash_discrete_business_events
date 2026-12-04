@@ -55,7 +55,6 @@ defmodule AshDiscreteBusinessEvents.Mappings.Compiler do
     |> put_value("value", op.value)
     |> put_value("reason", op.reason)
     |> put_value("normalize", op.normalize && Atom.to_string(op.normalize))
-    |> put_value("secret", canonical_secret(op.secret))
     |> Map.reject(fn {_key, value} -> is_nil(value) end)
   end
 
@@ -72,19 +71,6 @@ defmodule AshDiscreteBusinessEvents.Mappings.Compiler do
   end
 
   defp canonical_cases(_op), do: nil
-
-  # The digest secret is a `{module, function, args}` — a tuple has no
-  # JSON form, so the artifact carries it as a map. Only the CALL is
-  # stored; the secret itself never reaches an artifact (§ Digest).
-  defp canonical_secret({module, function, args}) do
-    %{
-      "module" => Atom.to_string(module),
-      "function" => Atom.to_string(function),
-      "args" => args
-    }
-  end
-
-  defp canonical_secret(_none), do: nil
 
   @doc """
   The content hash of an artifact — the first #{@hash_bytes} hex chars of
@@ -235,37 +221,23 @@ defmodule AshDiscreteBusinessEvents.Mappings.Compiler do
             inspect(op["normalize"])
         ]
       end,
-      secret_problems(target, op["secret"])
+      secret_problems(target, op)
     ])
   end
 
-  defp secret_problems(_target, nil), do: []
-
-  defp secret_problems(target, %{"module" => module, "function" => function, "args" => args})
-       when is_binary(module) and is_binary(function) and is_list(args) do
-    if Enum.all?(args, &json_term?/1) do
-      []
-    else
+  # The secret is package configuration only. An artifact is data, so a
+  # `secret` key on a digest op would let whoever writes it pick a function
+  # for the system to call.
+  defp secret_problems(target, op) do
+    if Map.has_key?(op, "secret") do
       [
-        "digest on `#{target}`: secret args must be JSON terms (the artifact is hashed and stored)"
+        "digest on `#{target}`: a digest op carries no `secret` — the secret comes only from " <>
+          "`config :ash_discrete_business_events, :digest_secret`"
       ]
+    else
+      []
     end
   end
-
-  defp secret_problems(target, _other) do
-    ["digest on `#{target}`: secret must be a {module, function, args}"]
-  end
-
-  defp json_term?(value) when is_binary(value) or is_number(value) or is_boolean(value),
-    do: true
-
-  defp json_term?(nil), do: true
-  defp json_term?(list) when is_list(list), do: Enum.all?(list, &json_term?/1)
-
-  defp json_term?(map) when is_map(map) and not is_struct(map),
-    do: Enum.all?(map, fn {key, value} -> is_binary(key) and json_term?(value) end)
-
-  defp json_term?(_other), do: false
 
   # ── the apply path ─────────────────────────────────────────────────────
 
@@ -426,17 +398,11 @@ defmodule AshDiscreteBusinessEvents.Mappings.Compiler do
   defp digest(op, payload) do
     normalize = String.to_existing_atom(op["normalize"])
 
-    case Digest.digest(fetch_path(payload, op["from"]), normalize, artifact_secret(op["secret"])) do
+    case Digest.digest(fetch_path(payload, op["from"]), normalize) do
       {:ok, nil} -> :skip
       {:ok, digest} -> {:write, digest}
       {:error, reason} -> {:error, reason}
     end
-  end
-
-  defp artifact_secret(nil), do: nil
-
-  defp artifact_secret(%{"module" => module, "function" => function, "args" => args}) do
-    {String.to_atom(module), String.to_atom(function), args}
   end
 
   defp coalesce(op, payload) do

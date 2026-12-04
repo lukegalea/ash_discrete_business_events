@@ -59,20 +59,17 @@ defmodule AshDiscreteBusinessEvents.DigestTest do
 
         digest(:email_digest,
           from: "Email",
-          normalize: :email,
-          secret: {AshDiscreteBusinessEvents.Fixtures.DigestSecret, :key, []}
+          normalize: :email
         )
 
         digest(:phone_digest,
           from: "Phone",
-          normalize: :phone,
-          secret: {AshDiscreteBusinessEvents.Fixtures.DigestSecret, :key, []}
+          normalize: :phone
         )
 
         digest(:handle_digest,
           from: "Handle",
-          normalize: :none,
-          secret: {AshDiscreteBusinessEvents.Fixtures.DigestSecret, :key, []}
+          normalize: :none
         )
       end
     end
@@ -131,7 +128,7 @@ defmodule AshDiscreteBusinessEvents.DigestTest do
         assert {:ok, unquote(normalised)} = Digest.normalize(unquote(input), unquote(normalize))
 
         assert {:ok, unquote(expected)} =
-                 Digest.digest(unquote(input), unquote(normalize), @secret)
+                 Digest.digest(unquote(input), unquote(normalize))
       end
     end
 
@@ -146,18 +143,18 @@ defmodule AshDiscreteBusinessEvents.DigestTest do
     end
 
     test "the digest is lowercase hex of 64 characters" do
-      {:ok, digest} = Digest.digest("a@example.com", :email, @secret)
+      {:ok, digest} = Digest.digest("a@example.com", :email)
       assert digest =~ ~r/\A[0-9a-f]{64}\z/
     end
   end
 
   describe "normalisation" do
     test "email trims and lowercases; two spellings of one address digest equal" do
-      assert Digest.digest("A@B.com", :email, @secret) ==
-               Digest.digest("\ta@b.COM\n", :email, @secret)
+      assert Digest.digest("A@B.com", :email) ==
+               Digest.digest("\ta@b.COM\n", :email)
 
-      refute Digest.digest("a@b.com", :email, @secret) ==
-               Digest.digest("a@c.com", :email, @secret)
+      refute Digest.digest("a@b.com", :email) ==
+               Digest.digest("a@c.com", :email)
     end
 
     test "phone keeps a leading plus and drops every other non-digit" do
@@ -173,10 +170,10 @@ defmodule AshDiscreteBusinessEvents.DigestTest do
 
     test "nil and blank input give nil, whatever the normalisation" do
       for normalize <- [:email, :phone, :none], input <- [nil, "", "   ", "\n"] do
-        assert {:ok, nil} = Digest.digest(input, normalize, @secret)
+        assert {:ok, nil} = Digest.digest(input, normalize)
       end
 
-      assert {:ok, nil} = Digest.digest("+ ( ) -", :phone, @secret)
+      assert {:ok, nil} = Digest.digest("+ ( ) -", :phone)
     end
 
     test "a blank value writes nothing into the mapping's data (no silent nils)" do
@@ -187,7 +184,7 @@ defmodule AshDiscreteBusinessEvents.DigestTest do
     end
 
     test "a value that is not text is refused" do
-      assert {:error, message} = Digest.digest(%{"a" => 1}, :email, @secret)
+      assert {:error, message} = Digest.digest(%{"a" => 1}, :email)
       assert message =~ "cannot digest a map"
     end
   end
@@ -217,7 +214,7 @@ defmodule AshDiscreteBusinessEvents.DigestTest do
 
     test "args reach the function" do
       assert {:ok, digest} = Digest.digest("x", :none, {DigestSecret, :key_of, ["k"]})
-      assert {:ok, ^digest} = Digest.digest("x", :none, @secret)
+      assert {:ok, ^digest} = Digest.digest("x", :none)
     end
 
     test "the package configuration is the default when the operator names none" do
@@ -333,8 +330,7 @@ defmodule AshDiscreteBusinessEvents.DigestTest do
 
                            digest(:email,
                              from: "Email",
-                             normalize: :email,
-                             secret: {AshDiscreteBusinessEvents.Fixtures.DigestSecret, :key, []}
+                             normalize: :email
                            )
 
                            map(:occurred_at, from: "At", type: :utc_datetime_usec)

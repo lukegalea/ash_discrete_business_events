@@ -168,14 +168,15 @@ defmodule AshDiscreteBusinessEvents.Dsl.Mapping.Ops do
       The target must end in `_digest`, and a target whose name is a
       personal-data name plus `_digest` (e.g. `email_digest`) may be
       written by no other operator. A nil or blank source value writes
-      nothing. The secret is a host `{module, function, args}` that
-      returns a binary of at least 32 bytes; it is called whenever a
-      digest is computed, never compiled in. Without `secret:` the
-      package's `:digest_secret` configuration is used. A missing or short
-      secret fails the run.
+      nothing. The key is a host `{module, function, args}` from
+      `config :ash_discrete_business_events, :digest_secret`, returning a
+      binary of at least 32 bytes; it is called whenever a digest is
+      computed, never compiled in. It is config-only because a mapping
+      version is data, and data must not choose a function to run. A
+      missing or short secret fails the run.
       """,
       examples: [
-        ~s(digest :email_digest, from: "Email", normalize: :email, secret: {MyApp.Secrets, :digest_key, []})
+        ~s(digest :email_digest, from: "Email", normalize: :email)
       ],
       target: Op,
       args: [:target],
@@ -197,12 +198,6 @@ defmodule AshDiscreteBusinessEvents.Dsl.Mapping.Ops do
           doc:
             "How the value is normalised before keying: `:email` (trim, lowercase), " <>
               "`:phone` (keep a leading `+`, drop every other non-digit) or `:none` (unchanged)."
-        ],
-        secret: [
-          type: :mfa,
-          doc:
-            "A `{module, function, args}` returning the key (a binary of at least 32 bytes). " <>
-              "Defaults to the package's `:digest_secret` configuration."
         ]
       ]
     }

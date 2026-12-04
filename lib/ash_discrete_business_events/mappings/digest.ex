@@ -26,30 +26,24 @@ defmodule AshDiscreteBusinessEvents.Mappings.Digest do
 
   ## The secret
 
-  The secret is a `{module, function, args}` the host owns, declared on
-  the operator (`secret: {MyApp.Secrets, :digest, []}`) or once for the
-  package:
+  The secret is a `{module, function, args}` the host owns, set once in
+  its own configuration:
 
       config :ash_discrete_business_events, :digest_secret, {MyApp.Secrets, :digest, []}
 
   The function returns a binary of at least 32 bytes and is **called
   every time a digest is computed** — the secret is never compiled in,
-  never cached here, and never stored on a mapping artifact (only the
-  `{module, function, args}` is). A missing secret, a function that
-  raises or returns anything but a binary, or a binary shorter than 32
-  bytes is an error — never a silent unkeyed hash.
+  never cached here, and never stored on a mapping artifact. A missing
+  secret, a function that raises or returns anything but a binary, or a
+  binary shorter than 32 bytes is an error — never a silent unkeyed hash.
 
-  Because the `{module, function, args}` of an operator-level secret
-  lives on the stored artifact, who may write a `MappingVersion` decides
-  which function gets called when the mapping runs. Hosts that let
-  untrusted users author mapping versions should declare the secret in
-  package configuration only.
+  The secret is config-only because a mapping version is data, and data
+  must not choose a function for the system to run.
   """
 
   @min_secret_bytes 32
 
   @type normalize :: :email | :phone | :none
-  @type secret_mfa :: {module(), atom(), [term()]}
 
   @doc "The normalisations the `digest` operator accepts."
   @spec normalizations() :: [normalize()]
@@ -98,43 +92,41 @@ defmodule AshDiscreteBusinessEvents.Mappings.Digest do
   end
 
   @doc """
-  The digest of `value` under `secret`, called as a
-  `{module, function, args}`.
+  The digest of `value` under the configured secret.
 
   `{:ok, nil}` for a nil or blank input. The secret is still resolved
   first, so a missing or short secret is an error even when this value
   happens to be blank — a misconfiguration surfaces on the first run, not
   on the first row that has data.
   """
-  @spec digest(term(), normalize(), secret_mfa() | nil) ::
-          {:ok, String.t() | nil} | {:error, String.t()}
-  def digest(value, normalize, secret) do
-    with {:ok, key} <- fetch_secret(secret),
+  @spec digest(term(), normalize()) :: {:ok, String.t() | nil} | {:error, String.t()}
+  def digest(value, normalize) do
+    with {:ok, key} <- fetch_secret(),
          {:ok, normalised} <- normalize(value, normalize) do
       {:ok, normalised && hmac(key, normalised)}
     end
   end
 
   @doc """
-  Resolves the secret: `secret` when given, else the package's
-  `:digest_secret` configuration. Calls the function now; returns the
-  key or an error naming what is wrong.
+  Resolves the secret from the package's `:digest_secret` configuration.
+  Calls the function now; returns the key or an error naming what is
+  wrong.
   """
-  @spec fetch_secret(secret_mfa() | nil) :: {:ok, binary()} | {:error, String.t()}
-  def fetch_secret(nil) do
+  @spec fetch_secret() :: {:ok, binary()} | {:error, String.t()}
+  def fetch_secret do
     case Application.get_env(:ash_discrete_business_events, :digest_secret) do
       nil ->
         {:error,
-         "no digest secret: declare `secret: {module, function, args}` on the operator or " <>
-           "configure `config :ash_discrete_business_events, :digest_secret, {module, function, args}` " <>
+         "no digest secret: configure " <>
+           "`config :ash_discrete_business_events, :digest_secret, {module, function, args}` " <>
            "— a digest is never computed unkeyed"}
 
       configured ->
-        fetch_secret(configured)
+        resolve(configured)
     end
   end
 
-  def fetch_secret({module, function, args})
+  defp resolve({module, function, args})
       when is_atom(module) and is_atom(function) and is_list(args) do
     case call(module, function, args) do
       {:ok, key} when is_binary(key) and byte_size(key) >= @min_secret_bytes ->
@@ -157,7 +149,7 @@ defmodule AshDiscreteBusinessEvents.Mappings.Digest do
     end
   end
 
-  def fetch_secret(other) do
+  defp resolve(other) do
     {:error, "digest secret must be a {module, function, args}; got #{inspect(other)}"}
   end
 

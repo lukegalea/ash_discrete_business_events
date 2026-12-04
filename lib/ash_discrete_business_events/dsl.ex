@@ -204,8 +204,7 @@ defmodule AshDiscreteBusinessEvents.Dsl do
         concat :label, from: ["Name", "StageName"], separator: " / "
         constant :source_system, value: "salesforce"
 
-        digest :contact_email_digest, from: "ContactEmail", normalize: :email,
-          secret: {MyApp.Secrets, :digest_key, []}
+        digest :contact_email_digest, from: "ContactEmail", normalize: :email
 
         unmapped_because :owner_email, "PII — kept out of canonical events (§9.5)"
       end

@@ -28,7 +28,6 @@ defmodule AshDiscreteBusinessEvents.Dsl.Mapping.Op do
             value: nil,
             reason: nil,
             normalize: nil,
-            secret: nil,
             __spark_metadata__: nil
 
   @type op_name ::
@@ -45,7 +44,6 @@ defmodule AshDiscreteBusinessEvents.Dsl.Mapping.Op do
           value: term(),
           reason: String.t() | nil,
           normalize: :email | :phone | :none | nil,
-          secret: {module(), atom(), [term()]} | nil,
           __spark_metadata__: term()
         }
 
