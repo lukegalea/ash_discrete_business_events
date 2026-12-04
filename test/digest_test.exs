@@ -21,13 +21,17 @@ defmodule AshDiscreteBusinessEvents.DigestTest do
   cross-checked with `printf %s <value> | openssl dgst -sha256 -hmac`):
 
     * `+1 416 555 0199`, `416-555-0199` and `1-416-555-0199` (default
-      country code `"1"`), and with an extension — `+1 416 555 0199 ext. 12`,
-      `416.555.0199 x12`, `+1-416-555-0199;ext=12` — all give
+      country code `"1"`), with an extension — `+1 416 555 0199 ext. 12`,
+      `416.555.0199 x12`, `+1-416-555-0199;ext=12` — and with a leading
+      label — `Tel: 416-555-0199`, `Phone: +1 416 555 0199` — all give
       `+14165550199`, digest `a65dced4…44c0`.
     * `+44 (0)20 7946 0000` and `020 7946 0000` (default `"44"`) give
       `+442079460000`, digest `290cd181…6521`.
+    * A value with no digits at all (`N/A`, `TBD`, `none`, `-`) gives
+      `nil`: no digest, and the row still maps.
     * A national number with no `:default_country_code` is refused, as are
-      malformed numbers; refusal messages never echo the input.
+      values whose digits cannot be read as one number; refusal messages
+      never echo the input.
 
   A digest computed by another implementation of the contract must follow
   the same rules to compare equal.
@@ -63,7 +67,9 @@ defmodule AshDiscreteBusinessEvents.DigestTest do
     "1-416-555-0199",
     "+1 416 555 0199 ext. 12",
     "416.555.0199 x12",
-    "+1-416-555-0199;ext=12"
+    "+1-416-555-0199;ext=12",
+    "Tel: 416-555-0199",
+    "Phone: +1 416 555 0199"
   ]
 
   # Default country code "44": the national trunk zero, written inside
@@ -247,6 +253,68 @@ defmodule AshDiscreteBusinessEvents.DigestTest do
       assert {:error, _} = Digest.normalize("ext. 12 +1 416 555 0199", :phone)
     end
 
+    test "phone drops a leading label that ends in a colon" do
+      with_default_country_code("1", fn ->
+        for input <- [
+              "Tel: 416-555-0199",
+              "Tel:416-555-0199",
+              "Tel.: 416 555 0199",
+              "Phone: +1 416 555 0199",
+              "TEL:+1 (416) 555-0199",
+              "Mobile phone: 1-416-555-0199 ext. 12"
+            ] do
+          assert {:ok, "+14165550199"} = Digest.normalize(input, :phone), inspect(input)
+          assert {:ok, @nanp_digest} = Digest.digest(input, :phone), inspect(input)
+        end
+
+        # Without the colon the letters are not a label: the digits after
+        # them cannot be read as the number, so the value is refused.
+        assert {:error, message} = Digest.normalize("Tel 416-555-0199", :phone)
+        assert message =~ "colon"
+        refute message =~ "416"
+      end)
+
+      # A label does not supply a country: a national number still needs
+      # the default.
+      assert {:error, message} = Digest.normalize("Tel: 416-555-0199", :phone)
+      assert message =~ ":default_country_code"
+      assert {:ok, "+14165550199"} = Digest.normalize("Tel: +1 416 555 0199", :phone)
+    end
+
+    test "phone: a value with no digits at all is nil, with or without a default country code" do
+      placeholders = [
+        "N/A",
+        "n/a",
+        "TBD",
+        "none",
+        "-",
+        "--",
+        "Tel:",
+        "ext.",
+        "unknown",
+        "+ ( ) -"
+      ]
+
+      for input <- placeholders do
+        assert {:ok, nil} = Digest.normalize(input, :phone), inspect(input)
+        assert {:ok, nil} = Digest.digest(input, :phone), inspect(input)
+      end
+
+      with_default_country_code("1", fn ->
+        for input <- placeholders do
+          assert {:ok, nil} = Digest.digest(input, :phone), inspect(input)
+        end
+      end)
+    end
+
+    test "phone: a placeholder maps the row with no phone digest, never failing it" do
+      for input <- ["N/A", "TBD", "none", "-"] do
+        assert {:ok, canonical} = Compiler.run(contact_artifact(), payload(%{"Phone" => input}))
+        refute Map.has_key?(canonical.data, "phone_digest"), inspect(input)
+        assert Map.has_key?(canonical.data, "email_digest")
+      end
+    end
+
     test "phone removes the national trunk zero written inside an international number" do
       assert {:ok, "+442079460000"} = Digest.normalize("+44 (0)20 7946 0000", :phone)
 
@@ -317,7 +385,8 @@ defmodule AshDiscreteBusinessEvents.DigestTest do
               "00 44 20 7946 0000",
               "011 44 20 7946 0000",
               "+1 416 555 0199 $",
-              "416_555_0199"
+              "416_555_0199",
+              "+1 ٤١٦ ٥٥٥ ٠١٩٩"
             ] do
           assert {:error, message} = Digest.normalize(input, :phone), inspect(input)
           assert {:error, ^message} = Digest.digest(input, :phone)

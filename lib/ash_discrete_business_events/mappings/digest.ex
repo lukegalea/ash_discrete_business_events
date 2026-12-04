@@ -17,8 +17,8 @@ defmodule AshDiscreteBusinessEvents.Mappings.Digest do
     * `normalize: :email` — trim, then lowercase.
     * `normalize: :phone` — E.164, `"+<digits>"`. See below.
     * `normalize: :none` — the value is used unchanged.
-    * A nil or blank input (blank after normalisation, or a phone number
-      with no digits at all) gives `nil`.
+    * A nil or blank input (blank after normalisation, or a phone value
+      with no digits at all, such as `"N/A"` or `"-"`) gives `nil`.
     * The output is lowercase hex, 64 characters.
 
   A digest computed by another implementation of this contract must
@@ -29,17 +29,24 @@ defmodule AshDiscreteBusinessEvents.Mappings.Digest do
 
   ### Phone numbers
 
-    1. The value is trimmed. The number ends at the first extension
-       marker — any letter (`x`, `ext`, `ext.`, `extension`), `#`, `;`
-       (RFC 3966 `;ext=`) or `,` — and whatever follows is ignored. A
-       value with no digits before the marker is refused.
-    2. `(0)` — the national trunk zero written inside an international
+    1. The value is trimmed. A value with no digits at all (`"N/A"`,
+       `"TBD"`, `"none"`, `"-"`) gives `nil`: it carries no number, so
+       it has no match key. Every other rule below applies only to a
+       value that holds a digit.
+    2. A leading label — letters, spaces and `.`, ending in `:`, as in
+       `Tel: `, `Phone: ` or `Tel.: ` — is dropped.
+    3. The number ends at the first extension marker — any letter (`x`,
+       `ext`, `ext.`, `extension`), `#`, `;` (RFC 3966 `;ext=`) or `,` —
+       and whatever follows is ignored. A value with no digits before
+       the marker is refused (`x12`, or `Tel 416…` with no colon after
+       the label).
+    4. `(0)` — the national trunk zero written inside an international
        number, as in `+44 (0)20 7946 0000` — is removed.
-    3. The number may hold only digits, spaces, `-`, `.`, `(`, `)`, `/`
-       and one leading `+`; anything else (a `+` mid-string, say) is
-       refused. A number with no digits at all gives `nil`.
-    4. With a leading `+` the digits are the E.164 number.
-    5. Without one the number is national and needs
+    5. The number may hold only ASCII digits, spaces, `-`, `.`, `(`,
+       `)`, `/` and one leading `+`; anything else (a `+` mid-string, a
+       non-ASCII digit) is refused.
+    6. With a leading `+` the digits are the E.164 number.
+    7. Without one the number is national and needs
        `config :ash_discrete_business_events, :default_country_code, "1"`
        (`"1"`, `"+1"` or `1`; 1 to 3 digits; read at call time). With no
        default a national number is refused — the country is never
@@ -49,7 +56,7 @@ defmodule AshDiscreteBusinessEvents.Mappings.Digest do
        digits for country code 1; nothing for Italy (`39`), where the
        leading 0 is part of the number; one leading `0` otherwise — and
        `+<country code>` is put in front.
-    6. Country code 1 numbers must have exactly 10 digits after the 1;
+    8. Country code 1 numbers must have exactly 10 digits after the 1;
        any number must have 7 to 15 digits in all (the E.164 maximum).
        Integers are read through `to_string/1`, so they are national
        numbers.
@@ -116,26 +123,28 @@ defmodule AshDiscreteBusinessEvents.Mappings.Digest do
     if String.trim(value) == "", do: "", else: value
   end
 
-  # E.164, in order: cut at the extension marker, refuse anything that is
+  # E.164, in order: a value without a digit has no number (nil); drop a
+  # leading label, cut at the extension marker, refuse anything that is
   # not a phone-number character, take the digits, then either accept the
   # international number (`+`) or complete a national one with the
   # configured country code. No error message carries any part of the value.
+  defp any_digit, do: ~r/\p{Nd}/u
+  defp leading_label, do: ~r/\A\p{L}[\p{L}\s.]*:\s*/u
   defp extension_marker, do: ~r/[\p{L}#;,]/u
   defp number_chars, do: ~r/\A\+?[0-9\s\-.()\/]*\z/u
   @max_digits 15
   @min_digits 7
 
-  defp normalize_phone(""), do: ""
-
   defp normalize_phone(trimmed) do
-    {number, extension?} =
-      case Regex.split(extension_marker(), trimmed, parts: 2) do
-        [number, _extension] -> {number, true}
-        [number] -> {number, false}
-      end
+    if Regex.match?(any_digit(), trimmed),
+      do: read_phone(Regex.replace(leading_label(), trimmed, "")),
+      else: ""
+  end
 
+  defp read_phone(unlabelled) do
+    [number | _extension] = Regex.split(extension_marker(), unlabelled, parts: 2)
     number = number |> String.replace("(0)", "") |> String.trim()
-    digits = String.replace(number, ~r/\D/u, "")
+    digits = String.replace(number, ~r/[^0-9]/, "")
 
     cond do
       not Regex.match?(number_chars(), number) ->
@@ -143,11 +152,10 @@ defmodule AshDiscreteBusinessEvents.Mappings.Digest do
          "cannot digest a phone number: it holds a character other than digits, spaces, " <>
            "- . ( ) / and one leading +"}
 
-      digits == "" and extension? ->
-        {:error, "cannot digest a phone number: it has no digits before the extension"}
-
       digits == "" ->
-        ""
+        {:error,
+         "cannot digest a phone number: it has no digits before its first letter or " <>
+           "extension marker (a leading label ends in a colon, as in \"Tel: \")"}
 
       String.starts_with?(number, "+") ->
         validate_e164(digits)
