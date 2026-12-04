@@ -65,6 +65,13 @@ defmodule AshDiscreteBusinessEvents.Dsl do
         select "SELECT Id, Subject, IsDeleted, SystemModstamp FROM Task"
         query_all true
       end
+      """,
+      """
+      # a static filter, ANDed with the cursor condition; trusted source code, never user input
+      stream :won_opportunity do
+        select "SELECT Id, Name, Amount, SystemModstamp FROM Opportunity"
+        where "StageName = 'Closed Won'"
+      end
       """
     ],
     target: AshDiscreteBusinessEvents.Dsl.Source.Stream,
@@ -77,8 +84,19 @@ defmodule AshDiscreteBusinessEvents.Dsl do
       select: [
         type: :string,
         doc:
-          "The adapter's selection declaration (for Bulk API 2.0, the SOQL query). " <>
+          "The adapter's selection declaration (for Bulk API 2.0, the SOQL query, without a " <>
+            "WHERE clause; it must select `Id` and `SystemModstamp`, which the cursor uses). " <>
             "Adapter-dependent; the Salesforce adapter (BIZEV-7) requires it."
+      ],
+      where: [
+        type: :string,
+        doc:
+          "A static condition on the stream's rows (for Bulk API 2.0, a SOQL condition such " <>
+            "as `\"StageName = 'Closed Won'\"`). The adapter writes it in parentheses and " <>
+            "combines it with the cursor condition by `AND`: `WHERE (<where>) AND (<cursor>)`, " <>
+            "or `WHERE (<where>)` before there is a cursor. It is TRUSTED SOURCE CODE, spliced " <>
+            "into the query verbatim: write it in the DSL, never build it from user input or " <>
+            "runtime values."
       ],
       query_all: [
         type: :boolean,
@@ -104,6 +122,12 @@ defmodule AshDiscreteBusinessEvents.Dsl do
     and its streams. Region is required and first-class (§6): admission
     targets, hash chains, commit-order sequences and feed cursors are all
     per-region, so a source without a region has no honest place to land.
+
+    A source is one region unless it declares a `region_resolver`: then
+    each record's region comes from the resolver, called with the raw row,
+    and must be `region` or one of `regions`. A row the resolver refuses,
+    or resolves to a region the source does not allow, is refused and
+    reported, never landed under a default.
     """,
     examples: [
       """
@@ -116,6 +140,21 @@ defmodule AshDiscreteBusinessEvents.Dsl do
 
         stream :opportunity do
           select "SELECT Id, Name, StageName, Amount, SystemModstamp, LastModifiedById FROM Opportunity"
+        end
+      end
+      """,
+      """
+      # one source, a region per record: code, not data
+      source :salesforce do
+        adapter AshDiscreteBusinessEvents.Adapters.SalesforceBulk20
+        auth :nango, provider: "salesforce"
+        cursor :system_modstamp
+        region :us
+        regions [:ca]
+        region_resolver {MyApp.Residency, :region_of, []}
+
+        stream :account do
+          select "SELECT Id, Name, BillingCountry, SystemModstamp FROM Account"
         end
       end
       """
@@ -152,7 +191,26 @@ defmodule AshDiscreteBusinessEvents.Dsl do
         doc:
           "The region this source admits into — the admission target and the feed " <>
             "partition. CA and US never merge silently (§6): per-region chains, " <>
-            "locks, sequences and cursors all key off this."
+            "locks, sequences and cursors all key off this. Without a `region_resolver` " <>
+            "every record of the source lands here."
+      ],
+      regions: [
+        type: {:list, :atom},
+        default: [],
+        doc:
+          "Further regions a `region_resolver` may admit a record into, besides `region`. " <>
+            "Declaring them without a resolver is a compile error."
+      ],
+      region_resolver: [
+        type: :mfa,
+        doc:
+          "Resolves each record's region: `{module, function, args}`, called as " <>
+            "`apply(module, function, [raw_row | args])` with the raw row (a map of the " <>
+            "source's field names to the values it sent). It returns `{:ok, region}` for " <>
+            "`region` or one of `regions`, or `{:error, reason}`. A row it refuses, or " <>
+            "resolves to a region the source does not allow, is refused and reported in the " <>
+            "sync summary's `refused`, never landed under a default. Code, not data: the " <>
+            "function lives in the host. Without it, every record lands in `region`."
       ],
       rate_budget: [
         type: :keyword_list,

@@ -13,12 +13,14 @@ defmodule AshDiscreteBusinessEvents.Dsl.Source.Stream do
 
   defstruct name: nil,
             select: nil,
+            where: nil,
             query_all: false,
             __spark_metadata__: nil
 
   @type t :: %__MODULE__{
           name: atom() | nil,
           select: String.t() | nil,
+          where: String.t() | nil,
           query_all: boolean()
         }
 end

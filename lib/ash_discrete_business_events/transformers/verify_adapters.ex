@@ -9,7 +9,9 @@ defmodule AshDiscreteBusinessEvents.Transformers.VerifyAdapters do
   `AshDiscreteBusinessEvents.Adapters.Adapter` callback fails the host's
   COMPILATION, not the first sync; a source declaring more than one
   `auth` strategy is rejected outright (the promotion of
-  `Info.auth_of/1`'s old compile warning).
+  `Info.auth_of/1`'s old compile warning); and a source declaring
+  further `regions` without a `region_resolver` is rejected (nothing
+  could ever admit a record into them).
 
   A TRANSFORMER, not a Spark verifier — on Elixir 1.20, verifier errors
   surface from `after_verify` and only *warn*, and a conformance refusal
@@ -47,7 +49,7 @@ defmodule AshDiscreteBusinessEvents.Transformers.VerifyAdapters do
   end
 
   defp source_problems(source) do
-    Enum.concat(auth_problems(source), adapter_problems(source))
+    Enum.concat([auth_problems(source), adapter_problems(source), region_problems(source)])
     |> Enum.map(&"[source #{inspect(source.name)}] #{&1}")
   end
 
@@ -68,6 +70,15 @@ defmodule AshDiscreteBusinessEvents.Transformers.VerifyAdapters do
         ]
     end
   end
+
+  defp region_problems(%{regions: [_ | _], region_resolver: nil}) do
+    [
+      "declares `regions` without a `region_resolver`: every record of a source without " <>
+        "a resolver lands in its `region`; declare the resolver or drop `regions`"
+    ]
+  end
+
+  defp region_problems(_source), do: []
 
   defp adapter_problems(source) do
     case source.adapter do

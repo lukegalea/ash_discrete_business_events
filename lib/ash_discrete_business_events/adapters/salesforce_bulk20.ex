@@ -8,10 +8,45 @@ defmodule AshDiscreteBusinessEvents.Adapters.SalesforceBulk20 do
 
   Bulk 2.0 gives **state snapshots cursorable by `SystemModstamp`, not an
   event feed**: each sync runs one query job over
-  `WHERE SystemModstamp > <cursor> ORDER BY SystemModstamp`, downloads
-  the results, and the RAW LAYER's periods become the version
-  transitions — the discrete events are derived by mapping, never
-  invented here.
+  `WHERE <cursor condition> ORDER BY SystemModstamp, Id`, downloads the
+  results, and the RAW LAYER's periods become the version transitions —
+  the discrete events are derived by mapping, never invented here.
+
+  ## The query
+
+  The stream's `select` is the SOQL declaration (it carries no WHERE of
+  its own). The adapter appends, each condition in parentheses and
+  joined by `AND`:
+
+    * the stream's static `where`, when declared, verbatim — trusted
+      source code from the DSL, never user input;
+    * the cursor condition, once there is a cursor.
+
+  Datetime cursor values are written as unquoted ISO 8601 literals in
+  UTC with millisecond precision (`SystemModstamp > 2026-01-04T11:31:15.000Z`):
+  SOQL refuses a quoted datetime. A cursor value that is not a datetime
+  is written as a quoted, escaped string literal.
+
+  ## The cursor never cuts a tie
+
+  Many rows can share one `SystemModstamp` (a bulk update stamps them
+  all alike). A batch cut by `:limit` resumes with a keyset cursor, the
+  last landed row's `SystemModstamp` AND `Id`:
+
+      SystemModstamp > T OR (SystemModstamp = T AND Id > 'last id')
+
+  ordered by `SystemModstamp, Id`, so the rest of a tie, however large,
+  comes in the next batch. A batch that is not cut landed every row up
+  to its largest `SystemModstamp`, so its cursor is that value alone,
+  strictly greater from then on. Every row lands exactly once across
+  resumed batches and runs. Every row must therefore carry `Id` and
+  `SystemModstamp`; a batch without them is refused before it lands.
+
+  ## Result sets
+
+  Results are RFC 4180 CSV, parsed by
+  `AshDiscreteBusinessEvents.Adapters.SalesforceBulk20.CSV`: quoted
+  fields may hold commas, doubled quotes and line breaks.
 
   ## Deleted and archived rows
 
@@ -63,6 +98,7 @@ defmodule AshDiscreteBusinessEvents.Adapters.SalesforceBulk20 do
   alias AshDiscreteBusinessEvents.Adapters.BudgetExhausted
 
   @cursor_field "SystemModstamp"
+  @id_field "Id"
   @deleted_field "IsDeleted"
   @calls_per_batch 3
   @poll_attempts 120
@@ -101,19 +137,21 @@ defmodule AshDiscreteBusinessEvents.Adapters.SalesforceBulk20 do
     # download (PK-chunked downloads spend extra retrieves — accounted).
     with :ok <- budget_check(budget, calls_used, 1),
          {:ok, job_id} <- transport.create_query_job(conn, soql, opts),
-         :ok <- poll_until_complete(transport, conn, job_id),
+         :ok <- poll_until_complete(transport, conn, job_id, opts),
          :ok <- budget_check(budget, calls_used, 2),
          {:ok, %{records: records, pk_chunked?: chunked?}} <-
            transport.download_results(conn, job_id, opts),
          records = maybe_limit(records, limit),
+         :ok <- check_cursor_fields(stream, records),
          :ok <- check_deletion_flag(stream, records) do
-      next_cursor = next_cursor(records, cursor)
+      complete? = complete?(records, limit)
+      next_cursor = next_cursor(records, cursor, complete?)
 
       {:ok,
        %{
          records: records,
          next_cursor: next_cursor,
-         complete?: complete?(records, limit),
+         complete?: complete?,
          pk_chunked?: chunked?,
          api_calls_used: calls_used + calls_spent(chunked?)
        }}
@@ -141,22 +179,36 @@ defmodule AshDiscreteBusinessEvents.Adapters.SalesforceBulk20 do
 
   defp check_deletion_flag(_stream, _records), do: :ok
 
-  # The stream's `select` is the SOQL declaration; the cursor filter is
-  # appended (the declared select must not carry its own WHERE — the
-  # cursoring is the adapter's job).
-  defp soql(stream, cursor, limit) do
-    base = String.trim(stream.select || "")
+  # The cursor is computed from every row's SystemModstamp and Id: a row
+  # without them could never be resumed past honestly.
+  defp check_cursor_fields(stream, records) do
+    case Enum.find(records, &(blank?(&1[@cursor_field]) or blank?(&1[@id_field]))) do
+      nil ->
+        :ok
 
-    base =
-      if cursor == nil or cursor == %{} do
-        base
-      else
-        field = @cursor_field
-        value = Map.get(cursor, field)
-        "#{base} WHERE #{field} > #{soql_literal(value)}"
+      _row ->
+        {:error,
+         "stream #{inspect(stream.name)} returned a row without `#{@id_field}` or " <>
+           "`#{@cursor_field}`: the cursor cannot resume past it. Select both in the " <>
+           "stream's `select`."}
+    end
+  end
+
+  defp blank?(value), do: value in [nil, ""]
+
+  # The stream's `select` is the SOQL declaration (it carries no WHERE of
+  # its own); the static `where` and the cursor condition are appended,
+  # each in parentheses.
+  defp soql(stream, cursor, limit) do
+    select = String.trim(stream.select || "")
+
+    where =
+      case Enum.reject([static_condition(stream), cursor_condition(cursor)], &is_nil/1) do
+        [] -> ""
+        conditions -> " WHERE " <> Enum.map_join(conditions, " AND ", &"(#{&1})")
       end
 
-    base = "#{base} ORDER BY #{@cursor_field}"
+    base = "#{select}#{where} ORDER BY #{@cursor_field}, #{@id_field}"
 
     case limit do
       nil -> base
@@ -164,16 +216,81 @@ defmodule AshDiscreteBusinessEvents.Adapters.SalesforceBulk20 do
     end
   end
 
-  # SystemModstamp literals are SOQL datetimes, single-quoted ISO.
-  defp soql_literal(%DateTime{} = dt), do: "'" <> DateTime.to_iso8601(dt) <> "'"
-  defp soql_literal(value) when is_binary(value), do: "'" <> value <> "'"
-  defp soql_literal(value), do: to_string(value)
+  defp static_condition(%{where: where}) when is_binary(where) do
+    case String.trim(where) do
+      "" -> nil
+      condition -> condition
+    end
+  end
 
-  defp poll_until_complete(transport, conn, job_id) do
+  defp static_condition(_stream), do: nil
+
+  # `{T}` resumes strictly after T; `{T, id}` (a batch cut by the limit)
+  # resumes after the last landed row of T's tie.
+  defp cursor_condition(cursor) when is_map(cursor) do
+    case {Map.get(cursor, @cursor_field), Map.get(cursor, @id_field)} do
+      {nil, _id} ->
+        nil
+
+      {value, nil} ->
+        "#{@cursor_field} > #{cursor_literal(value)}"
+
+      {value, id} ->
+        literal = cursor_literal(value)
+
+        "#{@cursor_field} > #{literal} OR " <>
+          "(#{@cursor_field} = #{literal} AND #{@id_field} > #{string_literal(id)})"
+    end
+  end
+
+  defp cursor_condition(_cursor), do: nil
+
+  # SOQL datetime literals are unquoted ISO 8601; Salesforce stamps carry
+  # milliseconds, so the literal is the UTC instant at millisecond
+  # precision (equal to the stamp the row carried). Anything that is not
+  # a datetime is a quoted string literal.
+  defp cursor_literal(%DateTime{} = dt), do: datetime_literal(dt)
+
+  defp cursor_literal(value) when is_binary(value) do
+    case DateTime.from_iso8601(value) do
+      {:ok, dt, _offset} -> datetime_literal(dt)
+      {:error, _reason} -> string_literal(value)
+    end
+  end
+
+  defp cursor_literal(value) when is_number(value), do: to_string(value)
+  defp cursor_literal(value), do: string_literal(to_string(value))
+
+  defp datetime_literal(dt) do
+    {microsecond, _precision} = dt.microsecond
+    millisecond = div(microsecond, 1000) * 1000
+
+    dt
+    |> DateTime.shift_zone!("Etc/UTC")
+    |> Map.put(:microsecond, {millisecond, 3})
+    |> DateTime.to_iso8601()
+  end
+
+  # SOQL string literals: single-quoted, backslash escapes.
+  defp string_literal(value) do
+    escaped =
+      String.replace(value, ["\\", "'", "\"", "\n", "\r", "\t"], fn
+        "\\" -> "\\\\"
+        "'" -> "\\'"
+        "\"" -> "\\\""
+        "\n" -> "\\n"
+        "\r" -> "\\r"
+        "\t" -> "\\t"
+      end)
+
+    "'" <> escaped <> "'"
+  end
+
+  defp poll_until_complete(transport, conn, job_id, opts) do
     # Polls are capped by attempts, not budgeted individually: the two
     # certain spends (create + download) are the budgeted units.
     Enum.reduce_while(1..@poll_attempts, :ok, fn _attempt, :ok ->
-      case transport.job_state(conn, job_id, []) do
+      case transport.job_state(conn, job_id, opts) do
         {:ok, :completed} -> {:halt, :ok}
         {:ok, :in_progress} -> {:cont, :ok}
         {:error, _} = error -> {:halt, error}
@@ -212,17 +329,25 @@ defmodule AshDiscreteBusinessEvents.Adapters.SalesforceBulk20 do
   defp maybe_limit(records, nil), do: records
   defp maybe_limit(records, limit), do: Enum.take(records, limit)
 
-  # The cursor resumes STRICTLY AFTER the last record's SystemModstamp —
-  # an equal-timestamp boundary must not re-land forever. Records carry
-  # ISO strings from the API; the comparison is on the parsed instant
-  # when both sides parse, falling back to the string ordering.
-  defp next_cursor([], cursor), do: cursor || %{}
+  # A complete batch landed every row up to its largest SystemModstamp:
+  # resume STRICTLY AFTER it (an equal-timestamp boundary must not re-land
+  # forever). Records carry ISO strings from the API; the comparison is
+  # on the parsed instant when both sides parse, falling back to the
+  # string ordering.
+  #
+  # A batch cut by the limit may have cut a tie: resume after its LAST
+  # row, in the query's `SystemModstamp, Id` order, keyed on both.
+  defp next_cursor([], cursor, _complete?), do: cursor || %{}
 
-  defp next_cursor(records, _cursor) do
+  defp next_cursor(records, _cursor, false = _complete?) do
+    last = List.last(records)
+    %{@cursor_field => Map.fetch!(last, @cursor_field), @id_field => Map.fetch!(last, @id_field)}
+  end
+
+  defp next_cursor(records, _cursor, true = _complete?) do
     max_value =
       records
       |> Enum.map(&Map.get(&1, @cursor_field))
-      |> Enum.reject(&is_nil/1)
       |> Enum.max(&cursor_compare/2)
 
     %{@cursor_field => max_value}

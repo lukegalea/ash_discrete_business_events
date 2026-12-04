@@ -518,10 +518,11 @@ does not compile; a source declaring more than one `auth` edge is
 rejected outright (ADR 0011).
 
 **`Adapters.SalesforceBulk20`** implements the vertical (§7): one query
-job per sync — `WHERE SystemModstamp > <cursor> ORDER BY
-SystemModstamp` — polled to completion, results downloaded (PK-chunked
-result sets fetched whole, each chunk an accounted API call), the next
-cursor = the results' max `SystemModstamp`. **Budgets are data**: every
+job per sync — `WHERE (<stream where>) AND (<cursor condition>) ORDER BY
+SystemModstamp, Id` — polled to completion, results downloaded page by
+page (each extra page an accounted API call) and parsed as RFC 4180 CSV
+by `Adapters.SalesforceBulk20.CSV`, so quoted fields keep their commas,
+doubled quotes and line breaks. **Budgets are data**: every
 transport call is accounted against the source's `rate_budget`;
 exhaustion raises `Adapters.BudgetExhausted` inside the job — the job FAILs
 visibly, lineage records it, `Sync.run/1` returns
@@ -529,7 +530,55 @@ visibly, lineage records it, `Sync.run/1` returns
 at the last completed batch's cursor (never degrades). Tokens come from the configured
 `Adapters.AuthProvider` (ADR 0011: Nango yields tokens; a connection id
 is never an action argument; the HTTP seam is a behaviour — CI runs the
-adapter against the fixture-corpus transport, never a live org).
+adapter against fixture transports, never a live org).
+
+**The cursor.** Datetime cursor values are written as unquoted SOQL
+literals (`SystemModstamp > 2026-01-04T11:31:15.000Z`, UTC, milliseconds);
+SOQL refuses a quoted datetime. A batch that is not cut by `limit:`
+resumes strictly after its largest `SystemModstamp`. A batch the limit
+cuts may have cut a tie of equal stamps, so it resumes from a keyset
+cursor — the last row's `SystemModstamp` **and** `Id`:
+
+```text
+SystemModstamp > T OR (SystemModstamp = T AND Id > 'last id')
+```
+
+The rest of the tie, however large, comes in the next batch, and every
+row lands exactly once across resumed runs. Persist the cursor map as
+returned; the stream's `select` must include `Id` and `SystemModstamp`.
+
+**A static filter.** `where` on a stream is a SOQL condition, written in
+parentheses and ANDed with the cursor condition. It is trusted source
+code, spliced into the query verbatim — never build it from user input.
+
+```elixir
+stream :won_opportunity do
+  select "SELECT Id, Name, Amount, SystemModstamp FROM Opportunity"
+  where "StageName = 'Closed Won'"
+end
+# first sync: … FROM Opportunity WHERE (StageName = 'Closed Won') ORDER BY SystemModstamp, Id
+# later:      … WHERE (StageName = 'Closed Won') AND (SystemModstamp > 2026-03-01T09:18:00.000Z) …
+```
+
+**A region per record.** A source lands in its one `region` unless it
+declares a `region_resolver`, a `{module, function, args}` in the host
+called with each raw row, returning `{:ok, region}` for `region` or one
+of the source's `regions`, or `{:error, reason}`:
+
+```elixir
+source :salesforce do
+  adapter AshDiscreteBusinessEvents.Adapters.SalesforceBulk20
+  region :us
+  regions [:ca]
+  region_resolver {MyApp.Residency, :region_of, []}
+  # …
+end
+```
+
+Each admitted row lands in its own region, tagged with that region's
+name. A row whose resolver errors, or names a region the source does not
+allow, is refused: it lands nowhere, never under a default, and the sync
+summary reports it in `refused` (`%{external_id:, reason:}`).
 
 **Deleted and archived rows.** A plain `query` returns neither deleted
 rows nor archived activity records. Declare the stream `query_all true`
@@ -566,8 +615,9 @@ landing deleted rows that look live.
       )
   )
 
-summary.landed  # NEW periods (identical re-observations are no-ops)
-summary.cursor  # the water mark to persist on the sync-run record
+summary.landed   # NEW periods (identical re-observations are no-ops)
+summary.cursor   # the water mark to persist on the sync-run record
+summary.refused  # rows a region_resolver refused (always [] without one)
 ```
 
 ### The fixture corpus (§8's honest demo input)
