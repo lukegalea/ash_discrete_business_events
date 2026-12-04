@@ -51,8 +51,13 @@ defmodule AshDiscreteBusinessEvents.Adapters.SalesforceBulk20 do
   ordered by `SystemModstamp, Id`, so the rest of a tie, however large,
   comes in the next batch. A batch that is not cut landed every row up
   to its largest `SystemModstamp`, so its cursor is that value alone
-  (less the lookback, above). Every row lands at least once across
-  resumed batches and runs, and an unchanged row lands only once. Every row must therefore carry `Id` and
+  (less the lookback, above). An EMPTY batch that follows a batch the
+  limit cut (the last full batch held exactly `limit` rows) has caught
+  up as well: it resumes from the keyset cursor's stamp less the
+  lookback, never from the keyset cursor itself, so a late row at or
+  before that stamp is still read. Every row lands at least once across
+  resumed batches and runs, and an unchanged row lands only once. Every
+  row must therefore carry `Id` and
   `SystemModstamp`; a batch without them is refused before it lands.
 
   ## Result sets
@@ -425,6 +430,17 @@ defmodule AshDiscreteBusinessEvents.Adapters.SalesforceBulk20 do
   # A batch cut by the limit may have cut a tie: resume after its LAST
   # row, in the query's `SystemModstamp, Id` order, keyed on both — no
   # lookback inside a run; the batch that catches up applies it.
+  #
+  # An empty batch has caught up too. When the batch before it was full,
+  # the run is still on that batch's keyset cursor `{T, Id}`: resume from
+  # T less the lookback, as any caught-up batch does, or a row committed
+  # late at or before T would be skipped forever (and a quiet stream would
+  # keep the keyset cursor). A plain cursor already reaches back; it
+  # stays as it is.
+  defp next_cursor([], %{@cursor_field => value, @id_field => id}, _complete?, lookback)
+       when not is_nil(value) and not is_nil(id),
+       do: %{@cursor_field => reach_back(value, lookback)}
+
   defp next_cursor([], cursor, _complete?, _lookback), do: cursor || %{}
 
   defp next_cursor(records, _cursor, false = _complete?, _lookback) do

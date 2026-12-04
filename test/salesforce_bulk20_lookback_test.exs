@@ -179,4 +179,53 @@ defmodule AshDiscreteBusinessEvents.SalesforceBulk20LookbackTest do
 
     assert cursor == %{"SystemModstamp" => stamp(1), "Id" => prefix <> "001"}
   end
+
+  test "an empty batch after a full one reaches back from the keyset cursor" do
+    prefix = id_prefix()
+    rows = for n <- 0..3, do: row(prefix, n, 10 + n)
+    StrictTransport.stage(rows)
+
+    # Two full batches of exactly `limit` rows, then an empty, complete one.
+    assert {:ok, first} = sync(:lookback_account, nil, ~U[2026-03-01 09:20:00Z], limit: 2)
+    assert first.batches == 3
+    assert first.landed == 4
+
+    # Not the keyset cursor {09:13, …003}: its stamp less the 300 s lookback.
+    assert first.cursor == %{"SystemModstamp" => stamp(8)}
+
+    # Committed after the run's snapshots, stamped before the last full
+    # batch's largest stamp (09:12 < 09:13).
+    late = row(prefix, 4, 12)
+    StrictTransport.stage(rows ++ [late])
+
+    assert {:ok, second} =
+             sync(:lookback_account, first.cursor, ~U[2026-03-01 09:30:00Z], limit: 10)
+
+    assert second.landed == 1
+    assert [_version] = Observations.history(prefix <> "004", :lookback_account)
+  end
+
+  test "an empty, complete batch on a keyset cursor returns the plain cursor, reached back" do
+    prefix = id_prefix()
+    StrictTransport.stage(for n <- 0..1, do: row(prefix, n, 10 + n))
+    keyset = %{"SystemModstamp" => stamp(11), "Id" => prefix <> "001"}
+
+    assert {:ok, %{cursor: cursor, landed: 0}} =
+             sync(:lookback_account, keyset, ~U[2026-03-01 09:20:00Z], limit: 2)
+
+    assert served_ids() == []
+    assert cursor == %{"SystemModstamp" => stamp(6)}
+
+    # A quiet stream stays on the plain cursor: it does not keep reaching back.
+    StrictTransport.stage([])
+    assert {:ok, %{cursor: ^cursor}} = sync(:lookback_account, cursor, ~U[2026-03-01 09:25:00Z])
+
+    # Lookback 0: the plain cursor at the keyset's stamp.
+    StrictTransport.stage([])
+
+    assert {:ok, %{cursor: none}} =
+             sync(:lookback_none, keyset, ~U[2026-03-01 09:20:00Z], limit: 2)
+
+    assert none == %{"SystemModstamp" => stamp(11)}
+  end
 end
