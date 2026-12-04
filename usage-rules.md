@@ -350,6 +350,16 @@ platform through.
   a mapping decides what the deletion means (for example
   `decode :record_state, from: "IsDeleted", cases: %{"true" => "deleted",
   "false" => "live"}`).
+- A source that merges duplicates deletes the losing record and names the
+  survivor (Salesforce: `MasterRecordId`, landed through `query_all`). Add
+  `MasterRecordId` to the `select`: the deleted version then also carries
+  `source_metadata["merged_into"] = "<survivor external id>"`, next to
+  `"deleted" => true`. Downstream code that asks "deleted because merged
+  into X?" reads `source_metadata["merged_into"]`, never the source's
+  field. A plain deletion carries only `"deleted"`; live and restored
+  versions carry neither; an empty `MasterRecordId` is a plain deletion.
+  An adapter reports merges through the optional `merged_into/2` callback,
+  consulted only for rows `deleted?/2` reports deleted.
 - The stream's `select` MUST include `IsDeleted`. A `query_all` stream
   whose rows carry no `IsDeleted` fails the sync visibly before anything
   lands — never land a deleted row that looks live.

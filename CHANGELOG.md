@@ -51,6 +51,15 @@ listed under **Changed** with what a dependent has to do.
   marker instead of each source's field. Adapters report deletions
   through the new optional `Adapters.Adapter.deleted?/2` callback
   (`SalesforceBulk20.deleted?/2` reads `IsDeleted`).
+- A standard merge marker: a deleted version whose row the source reports
+  as merged into a survivor (Salesforce: a deleted row with a non-empty
+  `MasterRecordId`) carries `source_metadata["merged_into"] = <survivor
+  external id>` next to `"deleted" => true`; live and plainly deleted
+  versions carry no such key. Adapters report it through the new optional
+  `Adapters.Adapter.merged_into/2` callback
+  (`SalesforceBulk20.merged_into/2` reads `MasterRecordId`). The raw
+  payload is untouched. `StrictTransport` and the fixture corpus express
+  merged rows (`IsDeleted` `"true"` with `MasterRecordId`).
 - `lookback_seconds` on a stream (see Fixed).
 - `Adapters.SalesforceBulk20.StrictTransport`: the strict Bulk 2.0
   fixture transport, now public, for hosts and connector packages to test

@@ -44,6 +44,12 @@ defmodule AshDiscreteBusinessEvents.Adapters.SalesforceBulk20.FixtureCorpus do
   no-ops) and records nothing new (identical canonical facts are
   skipped).
 
+  A corpus run can carry deleted and merged rows: a CSV with `IsDeleted`
+  and `MasterRecordId` columns serves them as the source sent them. A
+  row with `IsDeleted` `true` lands with `source_metadata["deleted"]`;
+  with a non-empty `MasterRecordId` as well, also
+  `source_metadata["merged_into"]`.
+
   The `Auth` module half is the test double for the auth edge (ADR 0011:
   Nango yields tokens): it resolves each run's conn — the transport
   reads the run index from it. `Auth.advance/0` moves to the next

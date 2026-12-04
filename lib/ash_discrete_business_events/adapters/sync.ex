@@ -57,6 +57,15 @@ defmodule AshDiscreteBusinessEvents.Adapters.Sync do
   version that landed the deletion; a row restored in the source lands
   a new version without it.
 
+  A source that merges duplicates deletes the losing record and names the
+  survivor (Salesforce: `MasterRecordId`). When the adapter also reports
+  the survivor of a deleted row (its optional `merged_into/2` callback;
+  for Bulk 2.0 a deleted row with a non-empty `MasterRecordId`), that
+  version carries `source_metadata["merged_into"] = <survivor external
+  id>` alongside `"deleted" => true`. A plain deletion carries only
+  `"deleted"`; a live or restored version carries neither. The raw
+  payload is untouched.
+
   ## Region per record
 
   A source with a `region_resolver` (`{module, function, args}`) has
@@ -199,6 +208,8 @@ defmodule AshDiscreteBusinessEvents.Adapters.Sync do
       resolver: source.region_resolver,
       marks_deletions?:
         Code.ensure_loaded?(adapter) and function_exported?(adapter, :deleted?, 2),
+      marks_merges?:
+        Code.ensure_loaded?(adapter) and function_exported?(adapter, :merged_into, 2),
       sync_run: sync_run,
       adapter_opts: Keyword.get(opts, :adapter_opts, []),
       allowed_regions: Source.allowed_regions(source),
@@ -360,7 +371,19 @@ defmodule AshDiscreteBusinessEvents.Adapters.Sync do
   defp source_metadata(state, record) do
     %{"adapter" => inspect(state.adapter)}
     |> put_unless_nil("sync_run", state.sync_run)
-    |> put_unless_nil("deleted", deleted?(state, record) || nil)
+    |> put_deletion(state, record)
+  end
+
+  # A merge is a deletion that names its survivor: `"merged_into"` is
+  # only ever stamped next to `"deleted" => true`.
+  defp put_deletion(metadata, state, record) do
+    if deleted?(state, record) do
+      metadata
+      |> Map.put("deleted", true)
+      |> put_unless_nil("merged_into", merged_into(state, record))
+    else
+      metadata
+    end
   end
 
   defp put_unless_nil(map, _key, nil), do: map
@@ -368,6 +391,15 @@ defmodule AshDiscreteBusinessEvents.Adapters.Sync do
 
   defp deleted?(%{marks_deletions?: false}, _record), do: false
   defp deleted?(state, record), do: state.adapter.deleted?(state.stream, record) == true
+
+  defp merged_into(%{marks_merges?: false}, _record), do: nil
+
+  defp merged_into(state, record) do
+    case state.adapter.merged_into(state.stream, record) do
+      survivor when is_binary(survivor) and survivor != "" -> survivor
+      _ -> nil
+    end
+  end
 
   defp sync_run!(opts) do
     case Keyword.get(opts, :sync_run) do

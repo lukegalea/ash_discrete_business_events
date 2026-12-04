@@ -53,6 +53,12 @@ defmodule AshDiscreteBusinessEvents.Adapters.SalesforceBulk20.StrictTransport do
     * **`query` versus `queryAll`.** The adapter passes the job operation
       as the `:operation` option. A plain `query` does not return rows
       whose `IsDeleted` or `IsArchived` is `"true"`; `queryAll` does.
+    * **Merged rows.** Salesforce deletes the losing record of a merge and
+      names the survivor in `MasterRecordId`: stage such a row as
+      `%{"IsDeleted" => "true", "MasterRecordId" => "<survivor id>"}` (a
+      live row has `"MasterRecordId"` empty or absent). Like any deleted
+      row it is hidden from a plain `query`, returned by `queryAll`, and
+      served with `MasterRecordId` when the stream's `select` names it.
     * **Order, `LIMIT` and field projection.** Rows are filtered, ordered
       by `SystemModstamp, Id`, cut at the `LIMIT` and projected onto the
       selected fields (a field a row lacks is empty, as Salesforce writes
