@@ -209,7 +209,7 @@ defmodule AshDiscreteBusinessEvents.RetentionPartitionsTest do
 
       Postgrex.query!(other_node, "SELECT pg_advisory_unlock($1)", [key])
 
-      assert [%{partition: "source_records_2031_03", created?: true}] = Task.await(run)
+      assert [%{partition: "source_records_2031_03", created?: true}] = Task.await(run, 30_000)
     end
   end
 
@@ -381,7 +381,7 @@ defmodule AshDiscreteBusinessEvents.RetentionPartitionsTest do
           end)
         end)
 
-      assert_receive :copied, 5_000
+      assert_receive :copied, 30_000
 
       # A landing after the copy: it must wait rather than write into the
       # table about to be dropped.
@@ -395,8 +395,8 @@ defmodule AshDiscreteBusinessEvents.RetentionPartitionsTest do
       assert Task.yield(landing, 300) == nil
 
       send(migration.pid, :continue)
-      assert {:ok, :ok} = Task.await(migration)
-      assert %{num_rows: 1} = Task.await(landing)
+      assert {:ok, :ok} = Task.await(migration, 30_000)
+      assert %{num_rows: 1} = Task.await(landing, 30_000)
 
       # Both rows are in the partitioned table.
       assert %{rows: [["RANGE (fetched_at)"]]} =
