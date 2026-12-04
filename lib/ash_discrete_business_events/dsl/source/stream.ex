@@ -16,7 +16,6 @@ defmodule AshDiscreteBusinessEvents.Dsl.Source.Stream do
             where: nil,
             query_all: false,
             lookback_seconds: 300,
-            normalize: nil,
             __spark_metadata__: nil
 
   @type t :: %__MODULE__{
@@ -24,7 +23,6 @@ defmodule AshDiscreteBusinessEvents.Dsl.Source.Stream do
           select: String.t() | nil,
           where: String.t() | nil,
           query_all: boolean(),
-          lookback_seconds: non_neg_integer(),
-          normalize: {module(), atom(), [term()]} | nil
+          lookback_seconds: non_neg_integer()
         }
 end

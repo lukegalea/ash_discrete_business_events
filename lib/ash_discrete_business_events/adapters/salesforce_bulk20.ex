@@ -77,10 +77,12 @@ defmodule AshDiscreteBusinessEvents.Adapters.SalesforceBulk20 do
   through `land` as a NEW VERSION of its source record (a deleted row's
   `SystemModstamp` moves, so the cursor passes it and its payload
   differs), with the source's own flag on the version — `"IsDeleted"` is
-  `"true"` in the raw payload, exactly as the source sent it. Nothing is
-  hard-deleted and no tombstone is invented: the prior versions stay
-  readable as-of, and what a deletion MEANS (retract a statement, retire
-  a golden record) is the mapping's business.
+  `"true"` in the raw payload, exactly as the source sent it — and the
+  standard deletion marker `source_metadata["deleted"] = true` (see
+  `deleted?/2` and `Adapters.Sync`). Nothing is hard-deleted and no
+  tombstone is invented: the prior versions stay readable as-of, and
+  what a deletion MEANS (retract a statement, retire a golden record) is
+  the mapping's business.
 
   Because the flag is the only signal, a `query_all` stream whose
   `select` omits `IsDeleted` is refused at the first sync, never landed:
@@ -155,6 +157,21 @@ defmodule AshDiscreteBusinessEvents.Adapters.SalesforceBulk20 do
 
   @impl true
   def api_calls_per_batch, do: @calls_per_batch
+
+  @doc """
+  Whether the source reports `record` as deleted: its `IsDeleted` is
+  `"true"` (any case, as the CSV result carries it) or `true`. The sync
+  runner stamps such a version `source_metadata["deleted"] = true`.
+  """
+  @impl true
+  def deleted?(_stream, record), do: deleted_flag?(Map.get(record, @deleted_field))
+
+  defp deleted_flag?(true), do: true
+
+  defp deleted_flag?(value) when is_binary(value),
+    do: String.downcase(String.trim(value)) == "true"
+
+  defp deleted_flag?(_value), do: false
 
   @doc """
   One query job for `stream` after `cursor`: create, poll until complete,

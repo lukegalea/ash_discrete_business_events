@@ -45,18 +45,17 @@ defmodule AshDiscreteBusinessEvents.Adapters.Sync do
     * `:adapter`, `:auth_provider` — overrides (tests; otherwise the
       source's `adapter` and the configured auth edge).
 
-  ## Normalising rows
+  ## Deletions
 
-  A stream with `normalize {module, function, args}` has each row
-  rewritten before it lands: `apply(module, function, [row | args])`
-  returns `{:ok, row}` and that row is what lands (and what the
-  `region_resolver` sees). `{:error, reason}` refuses the row with
-  `{:normalize_error, reason}`; any other answer (or a row that is not a
-  map) with `{:invalid_normalize_return, answer}`. A refused row never
-  lands, half-normalised or otherwise, and is reported in `refused`; the
-  cursor still moves past it. A normaliser that raises fails the run
-  before its batch lands anything. The identity (`Id`) and the cursor
-  value are read from the row as fetched.
+  When the adapter reports a fetched row as deleted (its optional
+  `deleted?/2` callback; for Bulk 2.0 a `query_all` stream's row whose
+  `IsDeleted` is `"true"`), the version that row lands carries
+  `source_metadata["deleted"] = true`: one marker downstream code reads,
+  whatever the source calls its flag. A live row's version carries no
+  `"deleted"` key. The raw payload keeps the source's own flag as sent.
+  An identical re-observation lands nothing, so the marker stays on the
+  version that landed the deletion; a row restored in the source lands
+  a new version without it.
 
   ## Region per record
 
@@ -90,11 +89,9 @@ defmodule AshDiscreteBusinessEvents.Adapters.Sync do
       are temporal no-ops and don't count); `cursor` is the resume point
       to persist; `refused` lists the refused rows in order, each
       `%{external_id:, reason:}` with `reason` one of
-      `{:normalize_error, term}`, `{:invalid_normalize_return, term}`,
       `{:resolver_error, term}`, `{:region_not_allowed, region}` or
       `{:invalid_resolver_return, term}` (always `[]` without a
-      normaliser or a resolver); `sync_run` is the `:sync_run` given, or
-      `nil`.
+      resolver); `sync_run` is the `:sync_run` given, or `nil`.
     * `{:error, term}` — the job failed visibly. `Adapters.BudgetExhausted`
       and `Adapters.JobTimeout` (the source's job did not complete within
       the adapter's poll limit) carry what the completed portion achieved
@@ -200,7 +197,8 @@ defmodule AshDiscreteBusinessEvents.Adapters.Sync do
       region: region,
       residency_tag: residency_tag,
       resolver: source.region_resolver,
-      normalizer: Map.get(stream, :normalize),
+      marks_deletions?:
+        Code.ensure_loaded?(adapter) and function_exported?(adapter, :deleted?, 2),
       sync_run: sync_run,
       adapter_opts: Keyword.get(opts, :adapter_opts, []),
       allowed_regions: Source.allowed_regions(source),
@@ -291,54 +289,34 @@ defmodule AshDiscreteBusinessEvents.Adapters.Sync do
   # Records land through the LAND action — the typed boundary where
   # admission, idempotency and lineage attach (§1.2). A record that opens
   # a new period counts as landed; an identical re-observation is a
-  # temporal no-op and does not. Rows are normalised and their regions
-  # resolved for the whole batch before anything lands.
+  # temporal no-op and does not. Rows' regions are resolved for the whole
+  # batch before anything lands. A row lands exactly as fetched.
   defp land_records(state, records) do
     {admitted, refused} = admit(state, records)
 
     landed =
-      Enum.count(admitted, fn {record, payload, target} ->
-        land_record(state, record, payload, target)
-      end)
+      Enum.count(admitted, fn {record, target} -> land_record(state, record, target) end)
 
     {landed, refused}
   end
 
-  defp admit(%{resolver: nil, normalizer: nil} = state, records) do
-    {Enum.map(records, &{&1, &1, {state.region, state.residency_tag}}), []}
+  defp admit(%{resolver: nil} = state, records) do
+    {Enum.map(records, &{&1, {state.region, state.residency_tag}}), []}
   end
 
   defp admit(state, records) do
     {admitted, refused} =
       Enum.reduce(records, {[], []}, fn record, {admitted, refused} ->
-        with {:ok, payload} <- normalize(state, record),
-             {:ok, target} <- admit_region(state, payload) do
-          {[{record, payload, target} | admitted], refused}
-        else
+        case resolve_region(state, record) do
+          {:ok, region} ->
+            {[{record, {region, Atom.to_string(region)}} | admitted], refused}
+
           {:refused, reason} ->
             {admitted, [%{external_id: external_id(state, record), reason: reason} | refused]}
         end
       end)
 
     {Enum.reverse(admitted), Enum.reverse(refused)}
-  end
-
-  defp normalize(%{normalizer: nil}, record), do: {:ok, record}
-
-  defp normalize(%{normalizer: {module, function, args}}, record) do
-    case apply(module, function, [record | args]) do
-      {:ok, normalized} when is_map(normalized) -> {:ok, normalized}
-      {:error, reason} -> {:refused, {:normalize_error, reason}}
-      other -> {:refused, {:invalid_normalize_return, other}}
-    end
-  end
-
-  defp admit_region(%{resolver: nil} = state, _payload),
-    do: {:ok, {state.region, state.residency_tag}}
-
-  defp admit_region(state, payload) do
-    with {:ok, region} <- resolve_region(state, payload),
-         do: {:ok, {region, Atom.to_string(region)}}
   end
 
   defp resolve_region(%{resolver: {module, function, args}} = state, record) do
@@ -356,7 +334,7 @@ defmodule AshDiscreteBusinessEvents.Adapters.Sync do
     end
   end
 
-  defp land_record(state, record, payload, {region, residency_tag}) do
+  defp land_record(state, record, {region, residency_tag}) do
     landed =
       state.source_record.land!(%{
         source: state.source.name,
@@ -364,10 +342,10 @@ defmodule AshDiscreteBusinessEvents.Adapters.Sync do
         external_id: external_id(state, record),
         region: region,
         residency_tag: residency_tag,
-        raw_payload: payload,
+        raw_payload: record,
         cursor: %{to_string(state.source.cursor) => Map.get(record, cursor_field(state))},
         fetched_at: state.fetched_at,
-        source_metadata: source_metadata(state)
+        source_metadata: source_metadata(state, record)
       })
 
     # A NEW period carries the WRITE's recorded_at (the temporal
@@ -379,10 +357,17 @@ defmodule AshDiscreteBusinessEvents.Adapters.Sync do
     DateTime.compare(landed.recorded_at, state.run_started_at) != :lt
   end
 
-  defp source_metadata(%{sync_run: nil} = state), do: %{"adapter" => inspect(state.adapter)}
+  defp source_metadata(state, record) do
+    %{"adapter" => inspect(state.adapter)}
+    |> put_unless_nil("sync_run", state.sync_run)
+    |> put_unless_nil("deleted", deleted?(state, record) || nil)
+  end
 
-  defp source_metadata(state),
-    do: %{"adapter" => inspect(state.adapter), "sync_run" => state.sync_run}
+  defp put_unless_nil(map, _key, nil), do: map
+  defp put_unless_nil(map, key, value), do: Map.put(map, key, value)
+
+  defp deleted?(%{marks_deletions?: false}, _record), do: false
+  defp deleted?(state, record), do: state.adapter.deleted?(state.stream, record) == true
 
   defp sync_run!(opts) do
     case Keyword.get(opts, :sync_run) do

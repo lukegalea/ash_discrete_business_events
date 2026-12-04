@@ -74,10 +74,9 @@ defmodule AshDiscreteBusinessEvents.Dsl do
       end
       """,
       """
-      # canonical formats before landing; a row the normaliser refuses is reported, not landed
+      # re-read a wider window for a source that commits late
       stream :opportunity do
         select "SELECT Id, CloseDate, SystemModstamp FROM Opportunity"
-        normalize {MyApp.Canonical, :dates, [["CloseDate"]]}
         lookback_seconds 600
       end
       """
@@ -113,8 +112,9 @@ defmodule AshDiscreteBusinessEvents.Dsl do
           "Also return rows the source reports as deleted or archived. For Bulk API 2.0 " <>
             "this runs the job as `queryAll` instead of `query`. A deleted row lands as a " <>
             "new version of its source record, carrying the source's deletion flag " <>
-            "(`IsDeleted`), which the `select` must therefore include. It is never a hard " <>
-            "delete. Default `false`: a plain `query`."
+            "(`IsDeleted`), which the `select` must therefore include, and the standard " <>
+            "marker `source_metadata[\"deleted\"] = true`. It is never a hard delete. " <>
+            "Default `false`: a plain `query`."
       ],
       lookback_seconds: [
         type: :non_neg_integer,
@@ -126,18 +126,6 @@ defmodule AshDiscreteBusinessEvents.Dsl do
             "fetched by the next run. Landing is idempotent, so the overlap writes nothing. " <>
             "Set it above the source's longest commit delay; `0` resumes strictly after the " <>
             "largest value. Default 300."
-      ],
-      normalize: [
-        type: :mfa,
-        doc:
-          "Rewrites each row before it lands: `{module, function, args}`, called as " <>
-            "`apply(module, function, [row | args])` with the row as fetched (a map of the " <>
-            "source's field names to the values it sent). It returns `{:ok, row}` (a map), " <>
-            "or `{:error, reason}`. A row it refuses, or answers anything else for, is " <>
-            "refused and reported in the sync summary's `refused`, never landed " <>
-            "half-normalised; a normaliser that raises fails the run before its batch lands. " <>
-            "The row's identity (`Id`) and cursor value are read from the row as fetched. " <>
-            "Code, not data: the function lives in the host."
       ]
     ]
   }
