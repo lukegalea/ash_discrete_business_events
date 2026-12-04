@@ -11,7 +11,13 @@ defmodule AshDiscreteBusinessEvents.Dsl.Source do
   further regions a record may be admitted into), advisory rate budget,
   and the streams this source serves. Execution lives in the job
   templates (BIZEV-6/7).
+
+  A stream may declare its own `regions` and `region_resolver`; the
+  stream's setting wins over the source's (`region_resolver/2`,
+  `allowed_regions/2`).
   """
+
+  alias AshDiscreteBusinessEvents.Dsl.Source.Stream
 
   defstruct name: nil,
             adapter: nil,
@@ -37,10 +43,25 @@ defmodule AshDiscreteBusinessEvents.Dsl.Source do
         }
 
   @doc """
-  The regions a record of this source may be admitted into: `region`
-  plus the declared `regions`.
+  The region resolver that decides `stream`'s records: the stream's own
+  `region_resolver` when it declares one, otherwise the source's; `nil`
+  when neither does (every record lands in the source's `region`).
   """
-  @spec allowed_regions(t()) :: [atom()]
-  def allowed_regions(%__MODULE__{region: region, regions: regions}),
+  @spec region_resolver(t(), Stream.t()) :: {module(), atom(), [term()]} | nil
+  def region_resolver(%__MODULE__{region_resolver: resolver}, %Stream{region_resolver: nil}),
+    do: resolver
+
+  def region_resolver(%__MODULE__{}, %Stream{region_resolver: resolver}), do: resolver
+
+  @doc """
+  The regions a record of `stream` may be admitted into: the source's
+  `region` plus the stream's `regions` when it declares them, otherwise
+  the source's `regions`.
+  """
+  @spec allowed_regions(t(), Stream.t()) :: [atom()]
+  def allowed_regions(%__MODULE__{region: region, regions: regions}, %Stream{regions: nil}),
+    do: Enum.uniq([region | regions])
+
+  def allowed_regions(%__MODULE__{region: region}, %Stream{regions: regions}),
     do: Enum.uniq([region | regions])
 end

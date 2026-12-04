@@ -79,6 +79,29 @@ defmodule AshDiscreteBusinessEvents.Dsl do
         select "SELECT Id, CloseDate, SystemModstamp FROM Opportunity"
         lookback_seconds 600
       end
+      """,
+      """
+      # the first sync brings in two years; later syncs follow the cursor, unwindowed
+      stream :opportunity do
+        select "SELECT Id, Name, CreatedDate, SystemModstamp FROM Opportunity"
+        initial_window "CreatedDate = LAST_N_DAYS:730"
+      end
+      """,
+      """
+      # merged-away rows must say so: `merges true` needs queryAll and `MasterRecordId`
+      stream :account do
+        select "SELECT Id, Name, IsDeleted, MasterRecordId, SystemModstamp FROM Account"
+        query_all true
+        merges true
+      end
+      """,
+      """
+      # one stream of the source decides each record's region; the others land in `region`
+      stream :account do
+        select "SELECT Id, Name, BillingCountry, SystemModstamp FROM Account"
+        regions [:ca]
+        region_resolver {MyApp.Residency, :region_of, []}
+      end
       """
     ],
     target: AshDiscreteBusinessEvents.Dsl.Source.Stream,
@@ -101,9 +124,25 @@ defmodule AshDiscreteBusinessEvents.Dsl do
           "A static condition on the stream's rows (for Bulk API 2.0, a SOQL condition such " <>
             "as `\"StageName = 'Closed Won'\"`). The adapter writes it in parentheses and " <>
             "combines it with the cursor condition by `AND`: `WHERE (<where>) AND (<cursor>)`, " <>
-            "or `WHERE (<where>)` before there is a cursor. It is TRUSTED SOURCE CODE, spliced " <>
-            "into the query verbatim: write it in the DSL, never build it from user input or " <>
-            "runtime values."
+            "or `WHERE (<where>)` before there is a cursor. It applies to EVERY sync, so it must " <>
+            "not be relative to the clock: a permanent `\"CreatedDate = LAST_N_DAYS:730\"` " <>
+            "slides with each run, so a record that ages out is never read again (an edit to it " <>
+            "never lands) and what the stream holds depends on when each run happened, not on " <>
+            "the source's history; a re-sync from an earlier cursor lands a different set. " <>
+            "Bound the first sync with `initial_window` instead. It is TRUSTED SOURCE CODE, " <>
+            "spliced into the query verbatim: write it in the DSL, never build it from user " <>
+            "input or runtime values."
+      ],
+      initial_window: [
+        type: :string,
+        doc:
+          "A condition applied only while the stream has no cursor yet: the first sync's " <>
+            "backfill (for Bulk API 2.0, a SOQL condition such as " <>
+            "`\"CreatedDate = LAST_N_DAYS:730\"`, ANDed after `where`). It holds for every " <>
+            "batch of that backfill, across runs, until a batch catches up; from then on " <>
+            "syncs are incremental from the cursor and unwindowed, so a record outside the " <>
+            "window lands as soon as it changes. A cursor of `nil` (a deliberate full re-sync) " <>
+            "is a first sync again. TRUSTED SOURCE CODE, spliced verbatim like `where`."
       ],
       query_all: [
         type: :boolean,
@@ -115,6 +154,34 @@ defmodule AshDiscreteBusinessEvents.Dsl do
             "(`IsDeleted`), which the `select` must therefore include, and the standard " <>
             "marker `source_metadata[\"deleted\"] = true`. It is never a hard delete. " <>
             "Default `false`: a plain `query`."
+      ],
+      merges: [
+        type: :boolean,
+        default: false,
+        doc:
+          "The stream's rows can be merged at the source (Salesforce: the losing record is " <>
+            "deleted and its `MasterRecordId` names the survivor), and a merged-away row must " <>
+            "land as a merge (the `merged_into` marker next to the deletion marker), never " <>
+            "as a plain deletion. Compile-time checked: the stream must be `query_all true`, " <>
+            "its adapter must report merges (`merged_into/2`), and the adapter's own check " <>
+            "applies (Bulk API 2.0: the `select` must include `MasterRecordId`). Default " <>
+            "`false`: nothing is checked, and a merge is marked only when the row carries the " <>
+            "field."
+      ],
+      regions: [
+        type: {:list, :atom},
+        doc:
+          "This stream's further regions, besides the source's `region`; they replace the " <>
+            "source's `regions` for this stream. Only a resolver (the stream's or the " <>
+            "source's) can use them: declaring them without one is a compile error."
+      ],
+      region_resolver: [
+        type: :mfa,
+        doc:
+          "This stream's region resolver, winning over the source's (same contract as the " <>
+            "source's `region_resolver`). Lets one stream decide each record's region while " <>
+            "the source's other streams land in `region`, without splitting the stream into a " <>
+            "second source (the source name is part of every downstream identity)."
       ],
       lookback_seconds: [
         type: :non_neg_integer,
@@ -142,11 +209,13 @@ defmodule AshDiscreteBusinessEvents.Dsl do
     targets, hash chains, commit-order sequences and feed cursors are all
     per-region, so a source without a region has no honest place to land.
 
-    A source is one region unless it declares a `region_resolver`: then
-    each record's region comes from the resolver, called with the raw row,
-    and must be `region` or one of `regions`. A row the resolver refuses,
-    or resolves to a region the source does not allow, is refused and
-    reported, never landed under a default.
+    A source is one region unless a `region_resolver` applies: then each
+    record's region comes from the resolver, called with the raw row, and
+    must be `region` or one of `regions`. A row the resolver refuses, or
+    resolves to a region the stream does not allow, is refused and
+    reported, never landed under a default. `regions` and
+    `region_resolver` are declared on the source (every stream) or on a
+    stream (that stream only); a stream's setting wins over the source's.
     """,
     examples: [
       """
@@ -174,6 +243,25 @@ defmodule AshDiscreteBusinessEvents.Dsl do
 
         stream :account do
           select "SELECT Id, Name, BillingCountry, SystemModstamp FROM Account"
+        end
+      end
+      """,
+      """
+      # one source, one stream resolved per record; the other streams land in :us
+      source :salesforce do
+        adapter AshDiscreteBusinessEvents.Adapters.SalesforceBulk20
+        auth :nango, provider: "salesforce"
+        cursor :system_modstamp
+        region :us
+
+        stream :account do
+          select "SELECT Id, Name, BillingCountry, SystemModstamp FROM Account"
+          regions [:ca]
+          region_resolver {MyApp.Residency, :region_of, []}
+        end
+
+        stream :opportunity do
+          select "SELECT Id, Name, AccountId, SystemModstamp FROM Opportunity"
         end
       end
       """
@@ -211,14 +299,16 @@ defmodule AshDiscreteBusinessEvents.Dsl do
           "The region this source admits into — the admission target and the feed " <>
             "partition. CA and US never merge silently (§6): per-region chains, " <>
             "locks, sequences and cursors all key off this. Without a `region_resolver` " <>
-            "every record of the source lands here."
+            "(the source's or the stream's) every record of the stream lands here."
       ],
       regions: [
         type: {:list, :atom},
         default: [],
         doc:
-          "Further regions a `region_resolver` may admit a record into, besides `region`. " <>
-            "Declaring them without a resolver is a compile error."
+          "Further regions a `region_resolver` may admit a record into, besides `region`, " <>
+            "for every stream that declares no `regions` of its own. Declaring them when no " <>
+            "resolver can use them (none on the source, nor on a stream that inherits them) " <>
+            "is a compile error."
       ],
       region_resolver: [
         type: :mfa,
@@ -229,7 +319,8 @@ defmodule AshDiscreteBusinessEvents.Dsl do
             "`region` or one of `regions`, or `{:error, reason}`. A row it refuses, or " <>
             "resolves to a region the source does not allow, is refused and reported in the " <>
             "sync summary's `refused`, never landed under a default. Code, not data: the " <>
-            "function lives in the host. Without it, every record lands in `region`."
+            "function lives in the host. A stream's own `region_resolver` wins over this " <>
+            "one. Without either, every record lands in `region`."
       ],
       rate_budget: [
         type: :keyword_list,

@@ -45,6 +45,12 @@ defmodule AshDiscreteBusinessEvents.Adapters.Adapter do
       "deleted because merged into X" from a plain deletion without
       knowing the source's field. An adapter without it never marks a
       merge.
+    * `stream_problems/1` (optional) — what the adapter finds wrong with
+      a stream declaration, as messages (`[]` when nothing is). Called
+      for every stream at the host's compilation by
+      `Transformers.VerifyAdapters`; any message fails it. Bulk 2.0: a
+      stream declaring `merges true` whose `select` omits
+      `MasterRecordId`.
 
   ## The boundary's invariants, fixed by design and not up to the adapter
 
@@ -111,5 +117,11 @@ defmodule AshDiscreteBusinessEvents.Adapters.Adapter do
   @callback merged_into(AshDiscreteBusinessEvents.Dsl.Source.Stream.t(), record :: map()) ::
               String.t() | nil
 
-  @optional_callbacks deleted?: 2, merged_into: 2
+  @doc """
+  What is wrong with the `stream` declaration, as messages; `[]` when
+  nothing is. Any message fails the host's compilation.
+  """
+  @callback stream_problems(AshDiscreteBusinessEvents.Dsl.Source.Stream.t()) :: [String.t()]
+
+  @optional_callbacks deleted?: 2, merged_into: 2, stream_problems: 1
 end

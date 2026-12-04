@@ -28,8 +28,9 @@ defmodule AshDiscreteBusinessEvents.Adapters.Sync do
       defaults to now (the corpus import passes each run's manifest
       instant for determinism).
     * `:region`, `:residency_tag` — the admission target (default the
-      source's region; tag defaults to the region's name). A source with
-      a `region_resolver` takes neither: each record's region is its own.
+      source's region; tag defaults to the region's name). A stream with
+      a `region_resolver` (its own or its source's) takes neither: each
+      record's region is its own.
     * `:lineage_job` — a `Lineage.job/2` descriptor; `nil` (tests) skips
       lineage emission.
     * `:sync_run` — the caller's reference for this run (its sync-run
@@ -68,13 +69,15 @@ defmodule AshDiscreteBusinessEvents.Adapters.Sync do
 
   ## Region per record
 
-  A source with a `region_resolver` (`{module, function, args}`) has
-  each record's region resolved before any of its batch lands:
+  A stream with a `region_resolver` (`{module, function, args}`: the
+  stream's own, or else its source's) has each record's region resolved
+  before any of its batch lands:
   `apply(module, function, [raw_row | args])` returns `{:ok, region}`,
-  admitted when the region is the source's `region` or one of its
-  `regions` (landing with that region and its name as the residency
-  tag), or `{:error, reason}`. A row whose resolver errors, returns
-  anything else, or names a region the source does not allow is
+  admitted when the region is the source's `region` or one of the
+  stream's allowed regions (its own `regions`, or else the source's),
+  landing with that region and its name as the residency tag; or
+  `{:error, reason}`. A row whose resolver errors, returns
+  anything else, or names a region the stream does not allow is
   REFUSED: it does not land, under its region or any default, and the
   summary reports it. The cursor still moves past it — a refused row is
   the host's to act on (fix the data or the resolver, then resync from
@@ -191,7 +194,8 @@ defmodule AshDiscreteBusinessEvents.Adapters.Sync do
   defp sync_loop(adapter, source, stream, source_record, conn, opts) do
     cursor = Keyword.get(opts, :cursor)
     max_batches = Keyword.get(opts, :max_batches, @default_max_batches)
-    refuse_run_wide_region(source, opts)
+    resolver = Source.region_resolver(source, stream)
+    refuse_run_wide_region(stream, resolver, opts)
     sync_run = sync_run!(opts)
     region = Keyword.get(opts, :region, source.region)
     residency_tag = Keyword.get(opts, :residency_tag, to_string(region))
@@ -205,14 +209,14 @@ defmodule AshDiscreteBusinessEvents.Adapters.Sync do
       conn: conn,
       region: region,
       residency_tag: residency_tag,
-      resolver: source.region_resolver,
+      resolver: resolver,
       marks_deletions?:
         Code.ensure_loaded?(adapter) and function_exported?(adapter, :deleted?, 2),
       marks_merges?:
         Code.ensure_loaded?(adapter) and function_exported?(adapter, :merged_into, 2),
       sync_run: sync_run,
       adapter_opts: Keyword.get(opts, :adapter_opts, []),
-      allowed_regions: Source.allowed_regions(source),
+      allowed_regions: Source.allowed_regions(source, stream),
       fetched_at: fetched_at,
       limit: Keyword.get(opts, :limit),
       transport: Keyword.get(opts, :transport),
@@ -285,12 +289,12 @@ defmodule AshDiscreteBusinessEvents.Adapters.Sync do
   end
 
   # A run-wide region would contradict the per-record one.
-  defp refuse_run_wide_region(%{region_resolver: nil}, _opts), do: :ok
+  defp refuse_run_wide_region(_stream, nil = _resolver, _opts), do: :ok
 
-  defp refuse_run_wide_region(source, opts) do
+  defp refuse_run_wide_region(stream, _resolver, opts) do
     if Keyword.has_key?(opts, :region) or Keyword.has_key?(opts, :residency_tag) do
       raise ArgumentError,
-            "source #{inspect(source.name)} resolves each record's region (region_resolver); " <>
+            "stream #{inspect(stream.name)} resolves each record's region (region_resolver); " <>
               "`:region` and `:residency_tag` cannot set one for the whole run"
     end
 

@@ -18,6 +18,7 @@ defmodule AshDiscreteBusinessEvents.SalesforceBulk20QueryAllTest do
 
   alias AshDiscreteBusinessEvents.Adapters.SalesforceBulk20
   alias AshDiscreteBusinessEvents.Adapters.Sync
+  alias AshDiscreteBusinessEvents.Dsl.Source
   alias AshDiscreteBusinessEvents.Fixtures.Observations
   alias AshDiscreteBusinessEvents.Fixtures.SourceRecord
   alias AshDiscreteBusinessEvents.Info
@@ -49,6 +50,13 @@ defmodule AshDiscreteBusinessEvents.SalesforceBulk20QueryAllTest do
         stream :event do
           select "SELECT Id, Subject, SystemModstamp FROM Event"
           query_all(true)
+        end
+
+        # Merges declared: queryAll and MasterRecordId, checked at compile time.
+        stream :account_merges do
+          select "SELECT Id, Name, IsDeleted, MasterRecordId, SystemModstamp FROM Account"
+          query_all(true)
+          merges(true)
         end
       end
 
@@ -347,6 +355,120 @@ defmodule AshDiscreteBusinessEvents.SalesforceBulk20QueryAllTest do
       assert message =~ "runs as queryAll"
       assert message =~ "IsDeleted"
       assert Observations.history(id, :event) == []
+    end
+  end
+
+  describe "a stream declaring `merges true`" do
+    test "compiles with MasterRecordId selected, and lands a merged row as a merge" do
+      stream = Info.stream_of(Info.source(Host.QueryAll, :salesforce), :account_merges)
+      assert stream.merges == true
+
+      id = "001" <> String.pad_leading("#{System.unique_integer([:positive])}", 12, "0")
+      survivor = "001" <> String.pad_leading("#{System.unique_integer([:positive])}", 12, "0")
+
+      merged =
+        task_row(id, %{"Name" => "Acme", "IsDeleted" => "true", "MasterRecordId" => survivor})
+
+      assert {:ok, %{landed: 1}} =
+               sync(:account_merges, [merged], ~U[2026-10-01 15:00:00.000000Z])
+
+      assert [gone] = Observations.history(id, :account_merges)
+      assert gone.source_metadata["deleted"] == true
+      assert gone.source_metadata["merged_into"] == survivor
+    end
+
+    test "whose select omits MasterRecordId fails compilation" do
+      assert_raise Spark.Error.DslError,
+                   ~r/stream :account declares `merges true` but its `select` omits `MasterRecordId`/,
+                   fn ->
+                     defmodule Host.MergesWithoutField do
+                       use AshDiscreteBusinessEvents,
+                         domains: [AshDiscreteBusinessEvents.Fixtures.Domain]
+
+                       business_events do
+                         source :salesforce do
+                           adapter(AshDiscreteBusinessEvents.Adapters.SalesforceBulk20)
+                           region(:us)
+
+                           stream :account do
+                             select "SELECT Id, IsDeleted, SystemModstamp FROM Account"
+                             query_all(true)
+                             merges(true)
+                           end
+                         end
+                       end
+                     end
+                   end
+    end
+
+    test "without query_all fails compilation" do
+      assert_raise Spark.Error.DslError, ~r/`merges true` without `query_all true`/, fn ->
+        defmodule Host.MergesWithoutQueryAll do
+          use AshDiscreteBusinessEvents, domains: [AshDiscreteBusinessEvents.Fixtures.Domain]
+
+          business_events do
+            source :salesforce do
+              adapter(AshDiscreteBusinessEvents.Adapters.SalesforceBulk20)
+              region(:us)
+
+              stream :account do
+                select "SELECT Id, IsDeleted, MasterRecordId, SystemModstamp FROM Account"
+                merges(true)
+              end
+            end
+          end
+        end
+      end
+    end
+
+    test "on an adapter that cannot report merges fails compilation" do
+      assert_raise Spark.Error.DslError, ~r/cannot report merges/, fn ->
+        defmodule Host.MergesWithoutAdapterSupport do
+          use AshDiscreteBusinessEvents, domains: [AshDiscreteBusinessEvents.Fixtures.Domain]
+
+          business_events do
+            source :stub do
+              adapter(AshDiscreteBusinessEvents.Fixtures.StubAdapter)
+              region(:us)
+
+              stream :account do
+                select "SELECT Id, MasterRecordId, SystemModstamp FROM Account"
+                query_all(true)
+                merges(true)
+              end
+            end
+          end
+        end
+      end
+    end
+
+    test "Bulk 2.0 reads the select's field list, case-insensitively; without the flag, no check" do
+      merges = %Source.Stream{name: :account, query_all: true, merges: true}
+
+      for select <- [
+            "SELECT Id, IsDeleted, MasterRecordId, SystemModstamp FROM Account",
+            "SELECT Id,masterrecordid,SystemModstamp FROM Account",
+            "select Id, IsDeleted,\n  MASTERRECORDID\nfrom Account"
+          ] do
+        assert SalesforceBulk20.stream_problems(%{merges | select: select}) == [], select
+      end
+
+      for select <- [
+            "SELECT Id, IsDeleted, SystemModstamp FROM Account",
+            "SELECT Id, MasterRecordIdX, SystemModstamp FROM Account",
+            "SELECT Id, Master.MasterRecordId FROM Account"
+          ] do
+        assert [problem] = SalesforceBulk20.stream_problems(%{merges | select: select})
+        assert problem =~ "omits `MasterRecordId`"
+      end
+
+      # A stream without the flag is unchanged: the `:event` and `:task`
+      # streams above compile without it, with or without the field.
+      for name <- [:event, :task] do
+        stream = Info.stream_of(Info.source(Host.QueryAll, :salesforce), name)
+        assert stream.merges == false
+        assert SalesforceBulk20.stream_problems(stream) == []
+      end
     end
   end
 end

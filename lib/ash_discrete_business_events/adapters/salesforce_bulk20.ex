@@ -20,12 +20,32 @@ defmodule AshDiscreteBusinessEvents.Adapters.SalesforceBulk20 do
 
     * the stream's static `where`, when declared, verbatim — trusted
       source code from the DSL, never user input;
+    * the stream's `initial_window`, when declared, during the first
+      sync only (below) — verbatim, trusted like `where`;
     * the cursor condition, once there is a cursor.
 
   Datetime cursor values are written as unquoted ISO 8601 literals in
   UTC with millisecond precision (`SystemModstamp > 2026-01-04T11:31:15.000Z`):
   SOQL refuses a quoted datetime. A cursor value that is not a datetime
   is written as a quoted, escaped string literal.
+
+  ## The first sync's window
+
+  A stream's `initial_window` (say `"CreatedDate = LAST_N_DAYS:730"`)
+  bounds the backfill: it is ANDed into the query while the stream has
+  no cursor position (a `nil` cursor, or one without `SystemModstamp`).
+  A batch of that backfill cut by `:limit` resumes by keyset, as any
+  cut batch does, with `"initial_window" => true` in its cursor, so the
+  rest of the backfill (the next batch, or the next run when the run
+  stopped there) stays windowed. The first batch that catches up drops
+  it: from then on the query is the cursor condition alone, and a
+  record the window left out lands as soon as it changes. Persist the
+  cursor as returned.
+
+  A permanent `where` relative to the clock is no substitute: it slides
+  with every run, so a record that ages out of it is never read again
+  (its later edits never land), and what a stream holds depends on when
+  each run happened rather than on the source's history.
 
   ## The cursor reaches back
 
@@ -97,6 +117,12 @@ defmodule AshDiscreteBusinessEvents.Adapters.SalesforceBulk20 do
   `select` omits `IsDeleted` is refused at the first sync, never landed:
   a deleted row that looks live is worse than no deleted rows.
 
+  A merged-away row whose `MasterRecordId` is not selected lands as a
+  plain deletion. Whether an object can merge is the host's call, so the
+  check is opt-in: a stream declaring `merges true` whose `select` omits
+  `MasterRecordId` fails the host's compilation (`stream_problems/1`).
+  A stream without the flag is not checked.
+
   ## Polling the job
 
   The job is polled until it completes, waiting between polls with
@@ -144,6 +170,7 @@ defmodule AshDiscreteBusinessEvents.Adapters.SalesforceBulk20 do
   @id_field "Id"
   @deleted_field "IsDeleted"
   @merged_field "MasterRecordId"
+  @window_marker "initial_window"
   @calls_per_batch 3
   @max_polls 120
   @poll_backoff {1_000, 30_000}
@@ -201,6 +228,44 @@ defmodule AshDiscreteBusinessEvents.Adapters.SalesforceBulk20 do
   end
 
   @doc """
+  The stream declaration's problems for this adapter: a stream declaring
+  `merges true` must select `MasterRecordId` (otherwise a merged-away
+  row would land as a plain deletion). Other streams have none.
+  """
+  @impl true
+  def stream_problems(%{merges: true} = stream) do
+    if @merged_field in selected_fields(stream.select) do
+      []
+    else
+      [
+        "declares `merges true` but its `select` omits `#{@merged_field}`: a merged-away " <>
+          "row would land as a plain deletion. Add `#{@merged_field}` to the `select`."
+      ]
+    end
+  end
+
+  def stream_problems(_stream), do: []
+
+  # The field names of a `SELECT … FROM …`, as written. SOQL field names
+  # are case-insensitive, so the match is too.
+  defp selected_fields(select) when is_binary(select) do
+    case Regex.run(~r/\A\s*SELECT\s+(.+?)\s+FROM\s/is, select, capture: :all_but_first) do
+      [fields] -> fields |> String.split(",") |> Enum.map(&canonical_field/1)
+      nil -> []
+    end
+  end
+
+  defp selected_fields(_select), do: []
+
+  defp canonical_field(field) do
+    trimmed = String.trim(field)
+
+    if String.downcase(trimmed) == String.downcase(@merged_field),
+      do: @merged_field,
+      else: trimmed
+  end
+
+  @doc """
   One query job for `stream` after `cursor`: create, poll until complete,
   download.
 
@@ -228,7 +293,8 @@ defmodule AshDiscreteBusinessEvents.Adapters.SalesforceBulk20 do
     limit = Keyword.get(opts, :limit)
     budget = budget(source)
 
-    soql = soql(stream, cursor, limit)
+    windowed? = initial_window?(stream, cursor)
+    soql = soql(stream, cursor, limit, windowed?)
     opts = Keyword.put(opts, :operation, operation(stream))
 
     # Every call is budgeted before it is made: the create, each poll,
@@ -245,7 +311,11 @@ defmodule AshDiscreteBusinessEvents.Adapters.SalesforceBulk20 do
          :ok <- check_cursor_fields(stream, records),
          :ok <- check_deletion_flag(stream, records) do
       complete? = complete?(records, limit)
-      next_cursor = next_cursor(records, cursor, complete?, lookback(stream))
+
+      next_cursor =
+        records
+        |> next_cursor(cursor, complete?, lookback(stream))
+        |> mark_window(windowed? and not complete?)
 
       {:ok,
        %{
@@ -262,6 +332,21 @@ defmodule AshDiscreteBusinessEvents.Adapters.SalesforceBulk20 do
     do: seconds
 
   defp lookback(_stream), do: 0
+
+  # The stream is still in its first sync while it has no cursor position,
+  # or while its cursor is a backfill batch's keyset cursor marked as
+  # windowed. A batch that catches up returns an unmarked cursor.
+  defp initial_window?(stream, cursor) do
+    case {window_condition(stream), cursor} do
+      {nil, _cursor} -> false
+      {_window, %{@window_marker => true}} -> true
+      {_window, %{@cursor_field => value}} when not is_nil(value) -> false
+      {_window, _no_position} -> true
+    end
+  end
+
+  defp mark_window(cursor, true), do: Map.put(cursor, @window_marker, true)
+  defp mark_window(cursor, false), do: cursor
 
   # The Bulk 2.0 job operation for the stream — `queryAll` also returns
   # deleted and archived rows. The transport receives it as the
@@ -302,13 +387,14 @@ defmodule AshDiscreteBusinessEvents.Adapters.SalesforceBulk20 do
   defp blank?(value), do: value in [nil, ""]
 
   # The stream's `select` is the SOQL declaration (it carries no WHERE of
-  # its own); the static `where` and the cursor condition are appended,
-  # each in parentheses.
-  defp soql(stream, cursor, limit) do
+  # its own); the static `where`, the first sync's window and the cursor
+  # condition are appended, each in parentheses.
+  defp soql(stream, cursor, limit, windowed?) do
     select = String.trim(stream.select || "")
+    window = if windowed?, do: window_condition(stream)
 
     where =
-      case Enum.reject([static_condition(stream), cursor_condition(cursor)], &is_nil/1) do
+      case Enum.reject([static_condition(stream), window, cursor_condition(cursor)], &is_nil/1) do
         [] -> ""
         conditions -> " WHERE " <> Enum.map_join(conditions, " AND ", &"(#{&1})")
       end
@@ -321,14 +407,17 @@ defmodule AshDiscreteBusinessEvents.Adapters.SalesforceBulk20 do
     end
   end
 
-  defp static_condition(%{where: where}) when is_binary(where) do
-    case String.trim(where) do
+  defp static_condition(%{where: where}), do: condition(where)
+  defp window_condition(%{initial_window: window}), do: condition(window)
+
+  defp condition(text) when is_binary(text) do
+    case String.trim(text) do
       "" -> nil
       condition -> condition
     end
   end
 
-  defp static_condition(_stream), do: nil
+  defp condition(_text), do: nil
 
   # `{T}` resumes strictly after T; `{T, id}` (a batch cut by the limit)
   # resumes after the last landed row of T's tie.
