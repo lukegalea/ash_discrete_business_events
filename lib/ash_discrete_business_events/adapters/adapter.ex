@@ -45,6 +45,17 @@ defmodule AshDiscreteBusinessEvents.Adapters.Adapter do
       "deleted because merged into X" from a plain deletion without
       knowing the source's field. An adapter without it never marks a
       merge.
+    * `stream_problems/1` (optional) — what the adapter finds wrong with
+      a stream declaration, as messages (`[]` when nothing is). Called
+      for every stream at the host's compilation by
+      `Transformers.VerifyAdapters`; any message fails it. Bulk 2.0: a
+      stream declaring `merges true` whose `select` omits
+      `MasterRecordId`.
+    * `supports_initial_window?/0` (optional) — whether `fetch_batch/5`
+      applies a stream's `initial_window` while its cursor has no
+      position. A stream declaring `initial_window` on an adapter
+      without it (or answering `false`) fails the host's compilation:
+      the window would be ignored and the first sync unbounded.
 
   ## The boundary's invariants, fixed by design and not up to the adapter
 
@@ -81,6 +92,10 @@ defmodule AshDiscreteBusinessEvents.Adapters.Adapter do
       than silently exceeding it.
     * `:limit` — soft cap on records returned this batch (the adapter may
       return fewer; `complete?` says whether more remain).
+    * `:initial_window` — `false` to ignore the stream's `initial_window`
+      for this batch (a repair re-sync from a `nil` cursor that must see
+      every record); default `true`. Only an adapter that supports the
+      window reads it.
   """
   @callback fetch_batch(
               AshDiscreteBusinessEvents.Dsl.Source.t(),
@@ -111,5 +126,21 @@ defmodule AshDiscreteBusinessEvents.Adapters.Adapter do
   @callback merged_into(AshDiscreteBusinessEvents.Dsl.Source.Stream.t(), record :: map()) ::
               String.t() | nil
 
-  @optional_callbacks deleted?: 2, merged_into: 2
+  @doc """
+  What is wrong with the `stream` declaration, as messages; `[]` when
+  nothing is. Any message fails the host's compilation.
+  """
+  @callback stream_problems(AshDiscreteBusinessEvents.Dsl.Source.Stream.t()) :: [String.t()]
+
+  @doc """
+  Whether `fetch_batch/5` applies a stream's `initial_window`. Without
+  this callback (or when it answers `false`), declaring `initial_window`
+  on a stream fails the host's compilation.
+  """
+  @callback supports_initial_window?() :: boolean()
+
+  @optional_callbacks deleted?: 2,
+                      merged_into: 2,
+                      stream_problems: 1,
+                      supports_initial_window?: 0
 end

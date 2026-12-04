@@ -14,13 +14,19 @@ defmodule AshDiscreteBusinessEvents.SalesforceBulk20ReaderTest do
     * datetime cursors are unquoted SOQL literals, string cursors quoted;
     * a stream's static `where` is ANDed with the cursor condition;
     * a source's `region_resolver` admits each row into its own region,
-      and refuses and reports a row it cannot place.
+      and refuses and reports a row it cannot place;
+    * a stream's own `region_resolver` wins over the source's and decides
+      that stream alone, admitted against the source's `regions`;
+    * a run-wide `:region` must be one the stream may land in;
+    * a stream's `initial_window` bounds its first sync only, and a run
+      can lift it (`initial_window: false`).
   """
 
   use ExUnit.Case, async: true
 
   alias AshDiscreteBusinessEvents.Adapters.SalesforceBulk20.StrictTransport
   alias AshDiscreteBusinessEvents.Adapters.Sync
+  alias AshDiscreteBusinessEvents.Dsl.Source
   alias AshDiscreteBusinessEvents.Fixtures.Observations
   alias AshDiscreteBusinessEvents.Fixtures.SourceRecord
   alias AshDiscreteBusinessEvents.Info
@@ -66,6 +72,23 @@ defmodule AshDiscreteBusinessEvents.SalesforceBulk20ReaderTest do
           select "SELECT Id, StageName, SystemModstamp FROM Opportunity"
           where "StageName = 'Closed Won' OR StageName = 'Closed Lost'"
         end
+
+        stream :reader_windowed do
+          select "SELECT Id, Name, CreatedDate, SystemModstamp FROM Account"
+          initial_window("CreatedDate = LAST_N_DAYS:730")
+        end
+
+        stream :reader_won_windowed do
+          select "SELECT Id, StageName, SystemModstamp FROM Opportunity"
+          where "StageName = 'Closed Won'"
+          initial_window("CreatedDate = LAST_N_DAYS:730")
+        end
+
+        stream :reader_windowed_all do
+          select "SELECT Id, Name, CreatedDate, IsDeleted, SystemModstamp FROM Account"
+          query_all(true)
+          initial_window("CreatedDate = LAST_N_DAYS:730")
+        end
       end
 
       source :salesforce_regional do
@@ -82,6 +105,39 @@ defmodule AshDiscreteBusinessEvents.SalesforceBulk20ReaderTest do
 
         stream :reader_regional_account do
           select "SELECT Id, Name, BillingCountry, SystemModstamp FROM Account"
+        end
+
+        # The stream's resolver wins over the source's; its answers are
+        # admitted against the source's regions.
+        stream :reader_regional_override do
+          select "SELECT Id, Name, BillingCountry, SystemModstamp FROM Account"
+
+          region_resolver(
+            {AshDiscreteBusinessEvents.SalesforceBulk20ReaderTest.Residency, :by_country,
+             [%{"CA" => :ca, "FR" => :eu}]}
+          )
+        end
+      end
+
+      # One source, one stream resolved per record, the others in :us.
+      source :salesforce_mixed do
+        adapter(AshDiscreteBusinessEvents.Adapters.SalesforceBulk20)
+        auth(:nango, provider: "salesforce")
+        cursor(:system_modstamp)
+        region(:us)
+        regions([:ca])
+
+        stream :reader_mixed_account do
+          select "SELECT Id, Name, BillingCountry, SystemModstamp FROM Account"
+
+          region_resolver(
+            {AshDiscreteBusinessEvents.SalesforceBulk20ReaderTest.Residency, :by_country,
+             [%{"US" => :us, "CA" => :ca, "FR" => :eu}]}
+          )
+        end
+
+        stream :reader_mixed_contact do
+          select "SELECT Id, Name, BillingCountry, SystemModstamp FROM Contact"
         end
       end
     end
@@ -531,6 +587,25 @@ defmodule AshDiscreteBusinessEvents.SalesforceBulk20ReaderTest do
       end
     end
 
+    test "without a resolver, a run-wide :region outside the allowed regions is refused" do
+      prefix = id_prefix()
+      StrictTransport.stage([row(prefix, 0, 0)])
+
+      assert {:error, %ArgumentError{message: message}} =
+               sync(:salesforce, :reader_account, region: :ca, residency_tag: "ca")
+
+      assert message =~ "`:region` :ca is not one of stream :reader_account's allowed regions"
+      assert Observations.history(prefix <> "000", :reader_account) == []
+
+      # One of them is accepted, the source's own region as any other.
+      assert {:ok, %{landed: 1}} = sync(:salesforce, :reader_account, region: :us)
+    end
+
+    test "allowed_regions/1 answers the source's region plus its regions" do
+      assert Source.allowed_regions(Info.source(Host.Reader, :salesforce_regional)) == [:us, :ca]
+      assert Source.allowed_regions(Info.source(Host.Reader, :salesforce)) == [:us]
+    end
+
     test "without a resolver, every row lands in the source's region (today's behaviour)" do
       prefix = id_prefix()
       StrictTransport.stage([row(prefix, 0, 0), row(prefix, 1, 1)])
@@ -557,6 +632,316 @@ defmodule AshDiscreteBusinessEvents.SalesforceBulk20ReaderTest do
           end
         end
       end
+    end
+  end
+
+  # ── 6. a stream's own region resolver ─────────────────────────────────
+
+  describe "a stream with its own region_resolver" do
+    test "is read back from the DSL; its sibling streams have none" do
+      source = Info.source(Host.Reader, :salesforce_mixed)
+      account = Info.stream_of(source, :reader_mixed_account)
+      contact = Info.stream_of(source, :reader_mixed_contact)
+
+      assert source.region_resolver == nil
+      assert source.regions == [:ca]
+      assert {Residency, :by_country, [_table]} = Source.region_resolver(source, account)
+      assert Source.region_resolver(source, contact) == nil
+
+      # Admission is the source's list, whichever stream asks.
+      assert Source.allowed_regions(source) == [:us, :ca]
+    end
+
+    test "decides its rows' regions and refuses, and reports, the rest" do
+      prefix = id_prefix()
+
+      StrictTransport.stage([
+        row(prefix, 0, 0, %{"BillingCountry" => "US"}),
+        row(prefix, 1, 1, %{"BillingCountry" => "CA"}),
+        row(prefix, 2, 2, %{"BillingCountry" => "FR"}),
+        row(prefix, 3, 3, %{"BillingCountry" => ""})
+      ])
+
+      assert {:ok, summary} = sync(:salesforce_mixed, :reader_mixed_account, [])
+      assert summary.landed == 2
+
+      assert summary.refused == [
+               %{external_id: prefix <> "002", reason: {:region_not_allowed, :eu}},
+               %{external_id: prefix <> "003", reason: {:resolver_error, {:unknown_country, ""}}}
+             ]
+
+      assert [us] = Observations.history(prefix <> "000", :reader_mixed_account)
+      assert {us.region, us.residency_tag} == {:us, "us"}
+      assert [ca] = Observations.history(prefix <> "001", :reader_mixed_account)
+      assert {ca.region, ca.residency_tag} == {:ca, "ca"}
+
+      for n <- ["002", "003"],
+          do: assert(Observations.history(prefix <> n, :reader_mixed_account) == [])
+    end
+
+    test "leaves the source's other streams in the source's region" do
+      prefix = id_prefix()
+
+      StrictTransport.stage([
+        row(prefix, 0, 0, %{"BillingCountry" => "CA"}),
+        row(prefix, 1, 1, %{"BillingCountry" => "FR"})
+      ])
+
+      assert {:ok, %{landed: 2, refused: []}} =
+               sync(:salesforce_mixed, :reader_mixed_contact, [])
+
+      for n <- ["000", "001"] do
+        assert [version] = Observations.history(prefix <> n, :reader_mixed_contact)
+        assert {version.region, version.residency_tag} == {:us, "us"}
+      end
+    end
+
+    test "a run-wide :region is refused on the resolved stream only" do
+      StrictTransport.stage([])
+
+      assert {:error, %ArgumentError{message: message}} =
+               sync(:salesforce_mixed, :reader_mixed_account, region: :ca)
+
+      assert message =~ ":reader_mixed_account"
+      assert message =~ "region_resolver"
+
+      assert {:ok, %{landed: 0}} =
+               sync(:salesforce_mixed, :reader_mixed_contact, region: :us, residency_tag: "us")
+    end
+
+    test "wins over the source's resolver; its answers are admitted against the source's regions" do
+      source = Info.source(Host.Reader, :salesforce_regional)
+      assert Source.allowed_regions(source) == [:us, :ca]
+
+      prefix = id_prefix()
+
+      StrictTransport.stage([
+        # the source's table knows US; the stream's does not
+        row(prefix, 0, 0, %{"BillingCountry" => "US"}),
+        row(prefix, 1, 1, %{"BillingCountry" => "CA"}),
+        # the stream's resolver answers :eu, which the source does not allow
+        row(prefix, 2, 2, %{"BillingCountry" => "FR"})
+      ])
+
+      assert {:ok, summary} = sync(:salesforce_regional, :reader_regional_override, [])
+      assert summary.landed == 1
+
+      assert summary.refused == [
+               %{
+                 external_id: prefix <> "000",
+                 reason: {:resolver_error, {:unknown_country, "US"}}
+               },
+               %{external_id: prefix <> "002", reason: {:region_not_allowed, :eu}}
+             ]
+
+      assert [ca] = Observations.history(prefix <> "001", :reader_regional_override)
+      assert {ca.region, ca.residency_tag} == {:ca, "ca"}
+    end
+
+    test "the source's regions serve a stream's resolver" do
+      defmodule Host.SourceRegionsStreamResolver do
+        use AshDiscreteBusinessEvents, domains: [AshDiscreteBusinessEvents.Fixtures.Domain]
+
+        business_events do
+          source :salesforce do
+            adapter(AshDiscreteBusinessEvents.Adapters.SalesforceBulk20)
+            region(:us)
+            regions([:ca])
+
+            stream :account do
+              select "SELECT Id, BillingCountry, SystemModstamp FROM Account"
+
+              region_resolver(
+                {AshDiscreteBusinessEvents.SalesforceBulk20ReaderTest.Residency, :by_country,
+                 [%{"CA" => :ca}]}
+              )
+            end
+
+            stream :contact do
+              select "SELECT Id, SystemModstamp FROM Contact"
+            end
+          end
+        end
+      end
+
+      source = Info.source(Host.SourceRegionsStreamResolver, :salesforce)
+      assert Source.allowed_regions(source) == [:us, :ca]
+      assert Source.region_resolver(source, Info.stream_of(source, :contact)) == nil
+    end
+  end
+
+  # ── 7. the first sync's window ────────────────────────────────────────
+
+  describe "a stream's initial_window" do
+    @window "CreatedDate = LAST_N_DAYS:730"
+
+    test "is read back from the DSL" do
+      assert Info.stream(Host.Reader, :salesforce, :reader_windowed).initial_window == @window
+      assert Info.stream(Host.Reader, :salesforce, :reader_account).initial_window == nil
+    end
+
+    test "is ANDed in, after the where, while the stream has no cursor position" do
+      windowed =
+        "SELECT Id, Name, CreatedDate, SystemModstamp FROM Account " <>
+          "WHERE (CreatedDate = LAST_N_DAYS:730) ORDER BY SystemModstamp, Id"
+
+      assert soql_for(:reader_windowed, nil) == windowed
+      # a cursor without a position is no position
+      assert soql_for(:reader_windowed, %{}) == windowed
+
+      assert soql_for(:reader_won_windowed, nil) ==
+               "SELECT Id, StageName, SystemModstamp FROM Opportunity " <>
+                 "WHERE (StageName = 'Closed Won') AND (CreatedDate = LAST_N_DAYS:730) " <>
+                 "ORDER BY SystemModstamp, Id"
+    end
+
+    test "is dropped once the stream has a cursor, but not inside the first sync's backfill" do
+      cursor = %{"SystemModstamp" => "2026-03-01T09:18:00.000Z"}
+
+      assert soql_for(:reader_windowed, cursor) ==
+               "SELECT Id, Name, CreatedDate, SystemModstamp FROM Account " <>
+                 "WHERE (SystemModstamp > 2026-03-01T09:18:00.000Z) ORDER BY SystemModstamp, Id"
+
+      assert soql_for(:reader_won_windowed, cursor) ==
+               "SELECT Id, StageName, SystemModstamp FROM Opportunity " <>
+                 "WHERE (StageName = 'Closed Won') AND (SystemModstamp > 2026-03-01T09:18:00.000Z) " <>
+                 "ORDER BY SystemModstamp, Id"
+
+      backfill = Map.merge(cursor, %{"Id" => "001A", "initial_window" => true})
+
+      assert soql_for(:reader_windowed, backfill) ==
+               "SELECT Id, Name, CreatedDate, SystemModstamp FROM Account " <>
+                 "WHERE (CreatedDate = LAST_N_DAYS:730) AND " <>
+                 "(SystemModstamp > 2026-03-01T09:18:00.000Z OR " <>
+                 "(SystemModstamp = 2026-03-01T09:18:00.000Z AND Id > '001A')) " <>
+                 "ORDER BY SystemModstamp, Id"
+    end
+
+    test "bounds the whole first sync, across cut batches and runs; a later edit lands" do
+      prefix = id_prefix()
+      recent = %{"CreatedDate" => "2025-06-01T00:00:00.000Z"}
+      old = %{"CreatedDate" => "2019-06-01T00:00:00.000Z"}
+
+      # Old rows sit between recent ones by stamp: a backfill batch that
+      # dropped the window would read them.
+      rows = for n <- 0..8, do: row(prefix, n, n * 10, if(rem(n, 2) == 0, do: recent, else: old))
+      conditions = %{@window => &(&1["CreatedDate"] >= "2024")}
+      StrictTransport.stage(rows, conditions: conditions)
+
+      # Run 1 stops inside the backfill, after one cut batch.
+      assert {:ok, %{landed: 2, cursor: cursor}} =
+               sync(:salesforce, :reader_windowed, limit: 2, max_batches: 1)
+
+      assert cursor == %{
+               "SystemModstamp" => stamp(20),
+               "Id" => prefix <> "002",
+               "initial_window" => true
+             }
+
+      # Run 2 resumes it, still windowed, until a batch catches up: the
+      # cursor it returns is a plain one (the last stamp, less 300 s).
+      assert {:ok, %{landed: 3, cursor: caught_up}} =
+               sync(:salesforce, :reader_windowed, cursor: cursor, limit: 2)
+
+      assert caught_up == %{"SystemModstamp" => stamp(75)}
+
+      landed = fn n -> Observations.history(prefix <> "00#{n}", :reader_windowed) != [] end
+      assert Enum.filter(0..8, landed) == [0, 2, 4, 6, 8]
+
+      # Later syncs follow the cursor alone: an old record edited after the
+      # backfill lands; the old records nobody touched still do not.
+      edited = row(prefix, 1, 100, old)
+      StrictTransport.stage([edited | List.delete_at(rows, 1)], conditions: conditions)
+
+      assert {:ok, %{landed: 1}} = sync(:salesforce, :reader_windowed, cursor: caught_up)
+      assert Enum.filter(0..8, landed) == [0, 1, 2, 4, 6, 8]
+    end
+
+    test "a backfill the window matches nothing of still returns a position" do
+      prefix = id_prefix()
+      old = %{"CreatedDate" => "2019-06-01T00:00:00.000Z"}
+      conditions = %{@window => &(&1["CreatedDate"] >= "2024")}
+      StrictTransport.stage([row(prefix, 0, 0, old)], conditions: conditions)
+
+      before = DateTime.utc_now()
+
+      assert {:ok, %{landed: 0, cursor: %{"SystemModstamp" => position} = cursor}} =
+               sync(:salesforce, :reader_windowed, [])
+
+      finished = DateTime.utc_now()
+      assert map_size(cursor) == 1
+
+      # The query's start, less the 300 s lookback, as a millisecond literal.
+      {:ok, at, 0} = DateTime.from_iso8601(position)
+      floor = before |> DateTime.add(-300) |> DateTime.truncate(:millisecond)
+      assert DateTime.compare(at, floor) != :lt
+      assert DateTime.compare(at, DateTime.add(finished, -300)) != :gt
+
+      # So the next sync is incremental and unwindowed, not a first sync again.
+      assert soql_for(:reader_windowed, cursor) ==
+               "SELECT Id, Name, CreatedDate, SystemModstamp FROM Account " <>
+                 "WHERE (SystemModstamp > #{position}) ORDER BY SystemModstamp, Id"
+    end
+
+    test "a nil-cursor re-sync is windowed; `initial_window: false` repairs what it misses" do
+      prefix = id_prefix()
+      recent = %{"CreatedDate" => "2025-06-01T00:00:00.000Z", "IsDeleted" => "false"}
+      old = %{"CreatedDate" => "2019-06-01T00:00:00.000Z", "IsDeleted" => "false"}
+      conditions = %{@window => &(&1["CreatedDate"] >= "2024")}
+      rows = [row(prefix, 0, 0, recent), row(prefix, 1, 10, old)]
+      StrictTransport.stage(rows, conditions: conditions)
+
+      # An unwindowed run: its cut batch's cursor is not marked, so the
+      # run that resumes it is unwindowed too and lands the old record.
+      assert {:ok, %{landed: 1, cursor: cursor}} =
+               sync(:salesforce, :reader_windowed_all,
+                 initial_window: false,
+                 limit: 1,
+                 max_batches: 1
+               )
+
+      assert cursor == %{"SystemModstamp" => stamp(0), "Id" => prefix <> "000"}
+      assert {:ok, %{landed: 1}} = sync(:salesforce, :reader_windowed_all, cursor: cursor)
+
+      # The old record is deleted at the source.
+      deleted = row(prefix, 1, 20, %{old | "IsDeleted" => "true"})
+      StrictTransport.stage([hd(rows), deleted], conditions: conditions)
+      later = [fetched_at: ~U[2026-03-03 08:00:00.000000Z]]
+
+      # A re-sync from nil is windowed: the deletion is not seen.
+      assert {:ok, %{landed: 0}} = sync(:salesforce, :reader_windowed_all, later)
+      assert [live] = Observations.history(prefix <> "001", :reader_windowed_all)
+      refute Map.has_key?(live.source_metadata, "deleted")
+
+      # A repair re-sync sees it.
+      assert {:ok, %{landed: 1}} =
+               sync(:salesforce, :reader_windowed_all, [initial_window: false] ++ later)
+
+      assert [_live, gone] = Observations.history(prefix <> "001", :reader_windowed_all)
+      assert gone.source_metadata["deleted"] == true
+    end
+
+    test "on an adapter that does not support it fails compilation" do
+      assert_raise Spark.Error.DslError,
+                   ~r/stream :account declares `initial_window`, but adapter .*StubAdapter does not support it/,
+                   fn ->
+                     defmodule Host.WindowWithoutAdapterSupport do
+                       use AshDiscreteBusinessEvents,
+                         domains: [AshDiscreteBusinessEvents.Fixtures.Domain]
+
+                       business_events do
+                         source :stub do
+                           adapter(AshDiscreteBusinessEvents.Fixtures.StubAdapter)
+                           region(:us)
+
+                           stream :account do
+                             select "SELECT Id, CreatedDate, SystemModstamp FROM Account"
+                             initial_window("CreatedDate = LAST_N_DAYS:730")
+                           end
+                         end
+                       end
+                     end
+                   end
     end
   end
 end

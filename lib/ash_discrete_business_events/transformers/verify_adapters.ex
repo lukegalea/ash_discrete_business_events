@@ -9,9 +9,20 @@ defmodule AshDiscreteBusinessEvents.Transformers.VerifyAdapters do
   `AshDiscreteBusinessEvents.Adapters.Adapter` callback fails the host's
   COMPILATION, not the first sync; a source declaring more than one
   `auth` strategy is rejected outright (the promotion of
-  `Info.auth_of/1`'s old compile warning); and a source declaring
-  further `regions` without a `region_resolver` is rejected (nothing
-  could ever admit a record into them).
+  `Info.auth_of/1`'s old compile warning); a source's `regions` that no
+  `region_resolver` can use are rejected (nothing could ever admit a
+  record into them): when neither the source nor any of its streams
+  declares a resolver.
+
+  A stream declaring `merges true` (which implies `query_all`) needs an
+  adapter that exports `merged_into/2`; a stream declaring an
+  `initial_window` needs an adapter whose `supports_initial_window?/0`
+  (an optional callback) returns `true`, as an adapter that ignores the
+  window would backfill unbounded. The adapter's own
+  `stream_problems/1` (an optional callback; Bulk 2.0: a `merges`
+  stream's `select` must name `MasterRecordId`) must find nothing. It
+  runs for every stream, so an adapter can refuse what only it knows is
+  wrong with a declaration.
 
   A TRANSFORMER, not a Spark verifier — on Elixir 1.20, verifier errors
   surface from `after_verify` and only *warn*, and a conformance refusal
@@ -49,7 +60,12 @@ defmodule AshDiscreteBusinessEvents.Transformers.VerifyAdapters do
   end
 
   defp source_problems(source) do
-    Enum.concat([auth_problems(source), adapter_problems(source), region_problems(source)])
+    Enum.concat([
+      auth_problems(source),
+      adapter_problems(source),
+      region_problems(source),
+      Enum.flat_map(source.streams, &stream_problems(source, &1))
+    ])
     |> Enum.map(&"[source #{inspect(source.name)}] #{&1}")
   end
 
@@ -71,14 +87,63 @@ defmodule AshDiscreteBusinessEvents.Transformers.VerifyAdapters do
     end
   end
 
-  defp region_problems(%{regions: [_ | _], region_resolver: nil}) do
-    [
-      "declares `regions` without a `region_resolver`: every record of a source without " <>
-        "a resolver lands in its `region`; declare the resolver or drop `regions`"
-    ]
+  # `regions` serve resolvers only: the source's, or any stream's.
+  defp region_problems(%{regions: [_ | _], region_resolver: nil} = source) do
+    if Enum.any?(source.streams, &(&1.region_resolver != nil)) do
+      []
+    else
+      [
+        "declares `regions` without a `region_resolver`: every record of a stream without " <>
+          "a resolver lands in its `region`; declare the resolver (on the source or on a " <>
+          "stream) or drop `regions`"
+      ]
+    end
   end
 
   defp region_problems(_source), do: []
+
+  defp stream_problems(source, stream) do
+    Enum.concat([
+      merge_problems(source, stream),
+      window_problems(source, stream),
+      adapter_stream_problems(source, stream)
+    ])
+    |> Enum.map(&"stream #{inspect(stream.name)} #{&1}")
+  end
+
+  defp merge_problems(%{adapter: adapter}, %{merges: true}) when not is_nil(adapter) do
+    if exports?(adapter, :merged_into, 2),
+      do: [],
+      else: [
+        "declares `merges true`, but adapter #{inspect(adapter)} cannot report merges " <>
+          "(no `merged_into/2`)"
+      ]
+  end
+
+  defp merge_problems(_source, _stream), do: []
+
+  defp window_problems(%{adapter: adapter}, %{initial_window: window})
+       when is_binary(window) and not is_nil(adapter) do
+    if exports?(adapter, :supports_initial_window?, 0) and adapter.supports_initial_window?(),
+      do: [],
+      else: [
+        "declares `initial_window`, but adapter #{inspect(adapter)} does not support it " <>
+          "(`supports_initial_window?/0`): the first sync would not be bounded"
+      ]
+  end
+
+  defp window_problems(_source, _stream), do: []
+
+  defp adapter_stream_problems(%{adapter: nil}, _stream), do: []
+
+  defp adapter_stream_problems(%{adapter: adapter}, stream) do
+    if exports?(adapter, :stream_problems, 1), do: adapter.stream_problems(stream), else: []
+  end
+
+  defp exports?(module, function, arity),
+    do:
+      Code.ensure_compiled(module) == {:module, module} and
+        function_exported?(module, function, arity)
 
   defp adapter_problems(source) do
     case source.adapter do
