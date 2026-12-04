@@ -32,6 +32,13 @@ defmodule AshDiscreteBusinessEvents.Transformers.VerifyMappings do
   # obviously personal belong in the raw layer only, documented with
   # `unmapped_because`. NOT a PII oracle: an exhaustive classifier is
   # impossible; this catches the obvious, cheaply, at compile time.
+  #
+  # One exception, and only one: a personal-data name plus `_digest`
+  # (`email_digest`) is accepted when — and only when — its value comes
+  # from the keyed `digest` operator. The same name written by any other
+  # operator is refused, because a plain copy under a digest's name is a
+  # plaintext leak that looks like a pseudonym. (`Compiler.verify/1`
+  # separately refuses a `digest` into a target not ending in `_digest`.)
   @pii_targets ~w(email e_mail email_address mail phone phone_number mobile
                   ssn social_security_number tax_id national_id)
 
@@ -65,14 +72,36 @@ defmodule AshDiscreteBusinessEvents.Transformers.VerifyMappings do
 
   defp pii_problems(mapping) do
     mapping.ops
-    |> Enum.filter(fn op ->
-      (op.target && Atom.to_string(op.target) in @pii_targets) and
-        op.op != :unmapped_because
+    |> Enum.reject(&(&1.op in [:unmapped_because, :digest]))
+    |> Enum.flat_map(fn op ->
+      target = op.target && Atom.to_string(op.target)
+
+      cond do
+        target in @pii_targets ->
+          [
+            "[#{mapping.name}] canonical target `#{op.target}` looks like direct personal data " <>
+              "(#{op.op}) — PII stays in the raw layer; map a structural fact instead, write " <>
+              "a keyed digest with the `digest` operator to a `_digest` target, or document " <>
+              "the gap with `unmapped_because` (§9 risk 5, minimization at mapping time)"
+          ]
+
+        digest_of_pii?(target) ->
+          [
+            "[#{mapping.name}] canonical target `#{op.target}` carries a keyed digest's name " <>
+              "of direct personal data, but is written by #{op.op} — only the `digest` " <>
+              "operator may write it; a plain copy under a digest's name is plaintext"
+          ]
+
+        true ->
+          []
+      end
     end)
-    |> Enum.map(fn op ->
-      "[#{mapping.name}] canonical target `#{op.target}` looks like direct personal data " <>
-        "(#{op.op}) — PII stays in the raw layer; map a structural fact instead or document " <>
-        "the gap with `unmapped_because` (§9 risk 5, minimization at mapping time)"
-    end)
+  end
+
+  defp digest_of_pii?(nil), do: false
+
+  defp digest_of_pii?(target) do
+    String.ends_with?(target, "_digest") and
+      String.replace_suffix(target, "_digest", "") in @pii_targets
   end
 end

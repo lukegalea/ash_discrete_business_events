@@ -21,9 +21,11 @@ defmodule AshDiscreteBusinessEvents.Mappings.Compiler do
   """
 
   alias AshDiscreteBusinessEvents.Dsl.Mapping
+  alias AshDiscreteBusinessEvents.Mappings.Digest
 
   @hash_bytes 8
   @occurred_at_target "occurred_at"
+  @digest_suffix "_digest"
   @datetime_types [:utc_datetime_usec, :utc_datetime, :datetime]
 
   # ── artifact ───────────────────────────────────────────────────────────
@@ -52,6 +54,7 @@ defmodule AshDiscreteBusinessEvents.Mappings.Compiler do
     |> put_value("separator", op.separator)
     |> put_value("value", op.value)
     |> put_value("reason", op.reason)
+    |> put_value("normalize", op.normalize && Atom.to_string(op.normalize))
     |> Map.reject(fn {_key, value} -> is_nil(value) end)
   end
 
@@ -178,6 +181,8 @@ defmodule AshDiscreteBusinessEvents.Mappings.Compiler do
     ]
   end
 
+  defp op_problems(%{"op" => "digest"} = op), do: digest_problems(op)
+
   defp op_problems(%{"op" => "unmapped_because", "target" => @occurred_at_target}) do
     [
       "occurred_at cannot be declared unmapped — the occurred-vs-observed " <>
@@ -186,6 +191,53 @@ defmodule AshDiscreteBusinessEvents.Mappings.Compiler do
   end
 
   defp op_problems(_op), do: []
+
+  defp digest_problems(%{"target" => target} = op) do
+    Enum.concat([
+      if String.ends_with?(target, @digest_suffix) do
+        []
+      else
+        [
+          "digest on `#{target}`: the target name must end in `#{@digest_suffix}` — a digest " <>
+            "must be recognisable as one, and nothing else may be mistaken for it"
+        ]
+      end,
+      if target == @occurred_at_target do
+        ["digest cannot write `occurred_at` — it needs a datetime extraction"]
+      else
+        []
+      end,
+      if is_binary(op["from"]) and op["from"] != "" do
+        []
+      else
+        ["digest on `#{target}` has no source path"]
+      end,
+      if op["normalize"] in Enum.map(Digest.normalizations(), &Atom.to_string/1) do
+        []
+      else
+        [
+          "digest on `#{target}`: normalize must be one of " <>
+            "#{Enum.map_join(Digest.normalizations(), ", ", &inspect/1)}; got " <>
+            inspect(op["normalize"])
+        ]
+      end,
+      secret_problems(target, op)
+    ])
+  end
+
+  # The secret is package configuration only. An artifact is data, so a
+  # `secret` key on a digest op would let whoever writes it pick a function
+  # for the system to call.
+  defp secret_problems(target, op) do
+    if Map.has_key?(op, "secret") do
+      [
+        "digest on `#{target}`: a digest op carries no `secret` — the secret comes only from " <>
+          "`config :ash_discrete_business_events, :digest_secret`"
+      ]
+    else
+      []
+    end
+  end
 
   # ── the apply path ─────────────────────────────────────────────────────
 
@@ -298,6 +350,7 @@ defmodule AshDiscreteBusinessEvents.Mappings.Compiler do
       "coalesce" -> coalesce(op, payload)
       "concat" -> concat(op, payload)
       "constant" -> write(op, {:ok, op["value"]}, &cast(&1, type(op)))
+      "digest" -> digest(op, payload)
       "unmapped_because" -> :skip
     end
   end
@@ -336,6 +389,19 @@ defmodule AshDiscreteBusinessEvents.Mappings.Compiler do
           _ ->
             {:error, "no case for source value #{inspect(source_value)}"}
         end
+    end
+  end
+
+  # A nil or blank source value writes nothing, like every other operator
+  # (no silent nils). The secret is resolved on every call, never cached,
+  # and a missing or short one fails the run even for a blank value.
+  defp digest(op, payload) do
+    normalize = String.to_existing_atom(op["normalize"])
+
+    case Digest.digest(fetch_path(payload, op["from"]), normalize) do
+      {:ok, nil} -> :skip
+      {:ok, digest} -> {:write, digest}
+      {:error, reason} -> {:error, reason}
     end
   end
 

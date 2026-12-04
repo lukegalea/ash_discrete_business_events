@@ -27,12 +27,21 @@ defmodule AshDiscreteBusinessEvents.Adapters.SalesforceBulk20.ReqTransport do
   @impl true
   def create_query_job(%{instance_url: url, token: token}, soql, opts) do
     case req(:post, "#{url}/services/data/#{@api_version}/jobs/query", token,
-           json: %{operation: "query", query: soql},
+           json: %{operation: operation(opts), query: soql},
            opts: opts
          ) do
       {:ok, %{status: 200, body: %{"id" => id}}} -> {:ok, id}
       {:ok, %{status: status, body: body}} -> {:error, {:job_create_failed, status, body}}
       {:error, reason} -> {:error, reason}
+    end
+  end
+
+  # `:query_all` also returns deleted and archived rows; anything else is
+  # the plain `query` (the default).
+  defp operation(opts) do
+    case Keyword.get(opts, :operation) do
+      :query_all -> "queryAll"
+      _ -> "query"
     end
   end
 

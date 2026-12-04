@@ -58,6 +58,13 @@ defmodule AshDiscreteBusinessEvents.Dsl do
       stream :opportunity do
         select "SELECT Id, Name, StageName, Amount, SystemModstamp, LastModifiedById FROM Opportunity"
       end
+      """,
+      """
+      # deleted and archived rows too (Bulk API 2.0 queryAll); `IsDeleted` must be selected
+      stream :task do
+        select "SELECT Id, Subject, IsDeleted, SystemModstamp FROM Task"
+        query_all true
+      end
       """
     ],
     target: AshDiscreteBusinessEvents.Dsl.Source.Stream,
@@ -72,6 +79,16 @@ defmodule AshDiscreteBusinessEvents.Dsl do
         doc:
           "The adapter's selection declaration (for Bulk API 2.0, the SOQL query). " <>
             "Adapter-dependent; the Salesforce adapter (BIZEV-7) requires it."
+      ],
+      query_all: [
+        type: :boolean,
+        default: false,
+        doc:
+          "Also return rows the source reports as deleted or archived. For Bulk API 2.0 " <>
+            "this runs the job as `queryAll` instead of `query`. A deleted row lands as a " <>
+            "new version of its source record, carrying the source's deletion flag " <>
+            "(`IsDeleted`), which the `select` must therefore include. It is never a hard " <>
+            "delete. Default `false`: a plain `query`."
       ]
     ]
   }
@@ -164,8 +181,9 @@ defmodule AshDiscreteBusinessEvents.Dsl do
 
     The body's vocabulary is closed (§5.3, the ash_strangler shape —
     deterministic and provenance-carrying, forward-only, replay-checked):
-    `map`, `decode`, `coalesce`, `concat`, `constant`, and
-    `unmapped_because` (refusal-by-name). Redundant operators are refused
+    `map`, `decode`, `coalesce`, `concat`, `constant`, `digest` (a keyed
+    HMAC of a payload value, for contact points that must be comparable
+    but never readable) and `unmapped_because` (refusal-by-name). Redundant operators are refused
     BY NAME at compile time; every mapping must extract `occurred_at`
     (source truth time) from the payload — the occurred-vs-observed
     discipline is compiler-enforced, not convention.
@@ -185,6 +203,8 @@ defmodule AshDiscreteBusinessEvents.Dsl do
         coalesce :close_date, from: ["CloseDate", "ExpectedCloseDate"]
         concat :label, from: ["Name", "StageName"], separator: " / "
         constant :source_system, value: "salesforce"
+
+        digest :contact_email_digest, from: "ContactEmail", normalize: :email
 
         unmapped_because :owner_email, "PII — kept out of canonical events (§9.5)"
       end
@@ -206,6 +226,7 @@ defmodule AshDiscreteBusinessEvents.Dsl do
         AshDiscreteBusinessEvents.Dsl.Mapping.Ops.coalesce(),
         AshDiscreteBusinessEvents.Dsl.Mapping.Ops.concat(),
         AshDiscreteBusinessEvents.Dsl.Mapping.Ops.constant(),
+        AshDiscreteBusinessEvents.Dsl.Mapping.Ops.digest(),
         AshDiscreteBusinessEvents.Dsl.Mapping.Ops.unmapped_because()
       ]
     ],

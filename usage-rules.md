@@ -241,6 +241,25 @@ platform through.
 - Process correlation rides the row's `process_ref`, set from the
   mapping's `process_key` (a payload path) or by the caller.
 
+## Deleted and archived rows (Bulk 2.0)
+
+- A plain `query` returns neither deleted rows nor archived activity
+  records. `query_all true` on a stream runs its job as `queryAll`; the
+  default stays `query`. Only set it where deleted or archived rows are
+  wanted.
+- A deleted row lands as a **new version** of its source record, with the
+  source's own flag (`"IsDeleted" => "true"`) on that version. It is
+  never a hard delete and the adapter writes no tombstone: earlier
+  versions stay readable as-of, and a mapping decides what the deletion
+  means (for example `decode :record_state, from: "IsDeleted", cases:
+  %{"true" => "deleted", "false" => "live"}`).
+- The stream's `select` MUST include `IsDeleted`. A `query_all` stream
+  whose rows carry no `IsDeleted` fails the sync visibly before anything
+  lands — never land a deleted row that looks live.
+- Switching an existing stream to `query_all` leaves landed rows alone
+  and keeps the cursor, so only deletions after the cursor appear. To
+  pick up earlier ones, reset the cursor deliberately (`reset_cursor`).
+
 ## Working with the DSL
 
 - Sources and mappings are declared on a host module
@@ -255,6 +274,23 @@ platform through.
   refused at compile time. Keep PII in the raw layer and name the gap
   with `unmapped_because`. The guard catches obvious names only; it is
   not a PII classifier.
+- The one exception is the keyed `digest` operator: a personal-data name
+  plus `_digest` (`email_digest`) is accepted only when its value comes
+  from `digest`; a plain copy under that name is refused. `digest` itself
+  writes only to a target ending in `_digest`.
+- `digest :x_digest, from: "Path", normalize: :email | :phone | :none`
+  writes the lowercase hex HMAC-SHA256 of the normalised value (`:email`:
+  trim, lowercase; `:phone`: keep a leading `+`, drop other non-digits).
+  A nil or blank value writes nothing. The secret is a host
+  `{module, function, args}` in
+  `config :ash_discrete_business_events, :digest_secret` and nowhere else
+  (no `secret:` option; a stored artifact carrying one fails validation —
+  mapping versions are data and must not choose a function to run). It
+  returns at least 32 bytes and is called each time — never compiled in,
+  never cached, never put on an artifact. A missing or short secret fails
+  the run; never add an unkeyed fallback. Rotating the secret changes every
+  digest. Same contract as `ash_mdm`, so digests compare equal across the
+  two (test vectors are in `test/digest_test.exs`).
 - `region` is required on every source (§6). A source without a region
   has no honest place to land.
 
