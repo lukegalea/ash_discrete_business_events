@@ -276,6 +276,11 @@ operator accepts only its own options:
 - `concat :target, from: ["A", "B"], separator: " / "` — the non-nil
   parts joined.
 - `constant :target, value: "fixed"` — a fixed JSON-term value.
+- `digest :target_digest, from: "Path", normalize: :email` — the keyed
+  digest of a payload value: lowercase hex HMAC-SHA256 of the
+  normalised value, under a secret the host supplies. For a contact
+  point that must be comparable across events but never readable. See
+  [Keyed digests](#keyed-digests) below.
 - `unmapped_because :target, "why"` — refusal by name: a deliberately
   unmapped key and its reason are authored data carried on the artifact
   and surfaced on every apply, never a silent absence.
@@ -287,6 +292,47 @@ nil `constant`). It also enforces the **occurred-vs-observed discipline**
 (§1.3): every mapping must extract `occurred_at` — the source's truth
 time — from the payload with a datetime type. The mapping owns no clock;
 observed time is the write's business.
+
+### Keyed digests
+
+`digest` writes `HMAC-SHA256(secret, normalised value)` as lowercase hex,
+so two events about the same address carry the same digest and nothing a
+reader could reverse without the secret. An unkeyed hash of an email or
+phone number can be reversed by guessing candidates; a keyed one cannot.
+
+```elixir
+digest :email_digest, from: "ContactEmail", normalize: :email,
+  secret: {MyApp.Secrets, :digest_key, []}
+digest :phone_digest, from: "ContactPhone", normalize: :phone
+```
+
+- `normalize` is required: `:email` (trim, then lowercase), `:phone`
+  (keep a leading `+`, drop every other non-digit) or `:none`
+  (unchanged).
+- A nil or blank value gives no digest: the target is not written, like
+  every other operator.
+- The secret is a `{module, function, args}` the host owns, on the
+  operator or once in `config :ash_discrete_business_events,
+  :digest_secret, {module, function, args}`. The function returns a
+  binary of **at least 32 bytes** and is **called each time a digest is
+  computed** — never compiled in, never cached, never stored on the
+  mapping artifact (only the call is). A missing or short secret, or a
+  function that raises or returns a non-binary, fails the run with a
+  clear error; there is no unkeyed fallback.
+- The target name must end in `_digest`. A personal-data name plus
+  `_digest` (`email_digest`) is accepted from the `digest` operator and
+  refused from any other (see the guard under *Retention & GDPR*).
+- Rotating the secret changes every digest. Treat rotation as a planned
+  re-digest, not a configuration change.
+
+The contract is the same in `ash_mdm`, so a digest computed by either
+package compares equal. With the secret `String.duplicate("k", 32)`:
+
+| `normalize` | Input | Normalised | Digest |
+|---|---|---|---|
+| `:email` | `"  Jane.Doe@Example.COM "` | `jane.doe@example.com` | `a7a5e5854a251683ffa032c41afbb970213105c294c3349b502d56ea32d89a42` |
+| `:phone` | `" +1 (555) 010-0199 "` | `+15550100199` | `d9f95a9f02f3b6347da530976fc2ee5496d032b4aaaf2ec200cfcc2e5b64beea` |
+| `:none` | `"Synthetic Value 42"` | `Synthetic Value 42` | `f2784317156bec33396ff2924df4d8803eee912671d4b50c402cecc22446fa9b` |
 
 ### Rules as data
 
@@ -483,6 +529,27 @@ at the last completed batch's cursor (never degrades). Tokens come from the conf
 `Adapters.AuthProvider` (ADR 0011: Nango yields tokens; a connection id
 is never an action argument; the HTTP seam is a behaviour — CI runs the
 adapter against the fixture-corpus transport, never a live org).
+
+**Deleted and archived rows.** A plain `query` returns neither deleted
+rows nor archived activity records. Declare the stream `query_all true`
+and the job runs as Bulk 2.0 `queryAll`; the default stays `query`.
+
+```elixir
+stream :task do
+  select "SELECT Id, Subject, IsDeleted, SystemModstamp FROM Task"
+  query_all true
+end
+```
+
+A row the source reports as deleted lands through `land` like any other
+observation: as a **new version of its source record**, whose raw payload
+carries the source's own flag (`"IsDeleted" => "true"`). It is never a
+hard delete — the earlier versions stay readable as-of — and the adapter
+invents no tombstone. What a deletion *means* (say, retracting what the
+record asserted) is for the mapping to decide from the flag on that
+version. Because the flag is the only signal, a `query_all` stream whose
+`select` omits `IsDeleted` is refused at its first sync rather than
+landing deleted rows that look live.
 
 ```elixir
 # the sync job template (the host's Oban job calls this):
@@ -683,7 +750,11 @@ re-sync never resurrects purged history, it re-observes the present.
 a lint-level guard — canonical targets named like obvious direct
 personal data (`email`, `phone`, `ssn`, …) are REFUSED at compile time;
 PII belongs in the raw layer, and `unmapped_because` is the documented
-way to name the gap. Not a PII oracle — it catches the obvious,
+way to name the gap. The one exception is a keyed digest: a personal-data
+name plus `_digest` (`email_digest`) is accepted when its value comes
+from the `digest` operator, and refused from any other operator — a plain
+copy under a digest's name would be plaintext that looks like a
+pseudonym. Not a PII oracle — it catches the obvious,
 cheaply, at compile time.
 
 ## The BPMN trigger bridge (BIZEV-13, §5.2)

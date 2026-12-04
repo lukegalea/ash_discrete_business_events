@@ -6,7 +6,7 @@ defmodule AshDiscreteBusinessEvents.Dsl.Mapping.Op do
   @moduledoc """
   One operator of a mapping body — the unified target for the closed
   vocabulary (`map`, `decode`, `coalesce`, `concat`, `constant`,
-  `unmapped_because`).
+  `digest`, `unmapped_because`).
 
   Each operator has its OWN entity schema (schema-verified options: a
   typo is a compile error, and each shape accepts only its own options),
@@ -16,7 +16,7 @@ defmodule AshDiscreteBusinessEvents.Dsl.Mapping.Op do
   iteration).
   """
 
-  @ops [:map, :decode, :coalesce, :concat, :constant, :unmapped_because]
+  @ops [:map, :decode, :coalesce, :concat, :constant, :digest, :unmapped_because]
 
   defstruct op: nil,
             target: nil,
@@ -27,9 +27,12 @@ defmodule AshDiscreteBusinessEvents.Dsl.Mapping.Op do
             separator: nil,
             value: nil,
             reason: nil,
+            normalize: nil,
+            secret: nil,
             __spark_metadata__: nil
 
-  @type op_name :: :map | :decode | :coalesce | :concat | :constant | :unmapped_because
+  @type op_name ::
+          :map | :decode | :coalesce | :concat | :constant | :digest | :unmapped_because
 
   @type t :: %__MODULE__{
           op: op_name() | nil,
@@ -41,6 +44,8 @@ defmodule AshDiscreteBusinessEvents.Dsl.Mapping.Op do
           separator: String.t() | nil,
           value: term(),
           reason: String.t() | nil,
+          normalize: :email | :phone | :none | nil,
+          secret: {module(), atom(), [term()]} | nil,
           __spark_metadata__: term()
         }
 

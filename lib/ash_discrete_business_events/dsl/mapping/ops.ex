@@ -157,6 +157,58 @@ defmodule AshDiscreteBusinessEvents.Dsl.Mapping.Ops do
   end
 
   @doc false
+  def digest do
+    %Spark.Dsl.Entity{
+      name: :digest,
+      describe: """
+      Writes the keyed digest of a payload value: the lowercase hex
+      HMAC-SHA256 of the value normalised per `normalize`. For a contact
+      point that must be comparable across events but never readable.
+
+      The target must end in `_digest`, and a target whose name is a
+      personal-data name plus `_digest` (e.g. `email_digest`) may be
+      written by no other operator. A nil or blank source value writes
+      nothing. The secret is a host `{module, function, args}` that
+      returns a binary of at least 32 bytes; it is called whenever a
+      digest is computed, never compiled in. Without `secret:` the
+      package's `:digest_secret` configuration is used. A missing or short
+      secret fails the run.
+      """,
+      examples: [
+        ~s(digest :email_digest, from: "Email", normalize: :email, secret: {MyApp.Secrets, :digest_key, []})
+      ],
+      target: Op,
+      args: [:target],
+      auto_set_fields: [op: :digest, type: :string],
+      schema: [
+        target: [
+          type: :atom,
+          required: true,
+          doc: "The canonical target key; its name must end in `_digest`."
+        ],
+        from: [
+          type: :string,
+          required: true,
+          doc: "The source payload path (dot-separated for nested maps)."
+        ],
+        normalize: [
+          type: {:in, [:email, :phone, :none]},
+          required: true,
+          doc:
+            "How the value is normalised before keying: `:email` (trim, lowercase), " <>
+              "`:phone` (keep a leading `+`, drop every other non-digit) or `:none` (unchanged)."
+        ],
+        secret: [
+          type: :mfa,
+          doc:
+            "A `{module, function, args}` returning the key (a binary of at least 32 bytes). " <>
+              "Defaults to the package's `:digest_secret` configuration."
+        ]
+      ]
+    }
+  end
+
+  @doc false
   def unmapped_because do
     %Spark.Dsl.Entity{
       name: :unmapped_because,

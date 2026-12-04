@@ -13,6 +13,26 @@ defmodule AshDiscreteBusinessEvents.Adapters.SalesforceBulk20 do
   transitions — the discrete events are derived by mapping, never
   invented here.
 
+  ## Deleted and archived rows
+
+  A plain `query` returns neither deleted rows nor archived activity
+  records (a plain query of archived Tasks misses almost all of them). A
+  stream declared `query_all true` runs its job as Bulk 2.0 `queryAll`
+  instead; the default stays `query`.
+
+  A row the source reports as deleted is a row like any other: it lands
+  through `land` as a NEW VERSION of its source record (a deleted row's
+  `SystemModstamp` moves, so the cursor passes it and its payload
+  differs), with the source's own flag on the version — `"IsDeleted"` is
+  `"true"` in the raw payload, exactly as the source sent it. Nothing is
+  hard-deleted and no tombstone is invented: the prior versions stay
+  readable as-of, and what a deletion MEANS (retract a statement, retire
+  a golden record) is the mapping's business.
+
+  Because the flag is the only signal, a `query_all` stream whose
+  `select` omits `IsDeleted` is refused at the first sync, never landed:
+  a deleted row that looks live is worse than no deleted rows.
+
   ## Budget as data (§7)
 
   Every transport call is accounted against the source's `rate_budget`
@@ -43,6 +63,7 @@ defmodule AshDiscreteBusinessEvents.Adapters.SalesforceBulk20 do
   alias AshDiscreteBusinessEvents.Adapters.BudgetExhausted
 
   @cursor_field "SystemModstamp"
+  @deleted_field "IsDeleted"
   @calls_per_batch 3
   @poll_attempts 120
 
@@ -74,6 +95,7 @@ defmodule AshDiscreteBusinessEvents.Adapters.SalesforceBulk20 do
     budget = budget(source)
 
     soql = soql(stream, cursor, limit)
+    opts = Keyword.put(opts, :operation, operation(stream))
 
     # Two certain spends per batch: the job create and the results
     # download (PK-chunked downloads spend extra retrieves — accounted).
@@ -82,8 +104,9 @@ defmodule AshDiscreteBusinessEvents.Adapters.SalesforceBulk20 do
          :ok <- poll_until_complete(transport, conn, job_id),
          :ok <- budget_check(budget, calls_used, 2),
          {:ok, %{records: records, pk_chunked?: chunked?}} <-
-           transport.download_results(conn, job_id, opts) do
-      records = maybe_limit(records, limit)
+           transport.download_results(conn, job_id, opts),
+         records = maybe_limit(records, limit),
+         :ok <- check_deletion_flag(stream, records) do
       next_cursor = next_cursor(records, cursor)
 
       {:ok,
@@ -96,6 +119,27 @@ defmodule AshDiscreteBusinessEvents.Adapters.SalesforceBulk20 do
        }}
     end
   end
+
+  # The Bulk 2.0 job operation for the stream — `queryAll` also returns
+  # deleted and archived rows. The transport receives it as the
+  # `:operation` option (`:query` | `:query_all`).
+  defp operation(%{query_all: true}), do: :query_all
+  defp operation(_stream), do: :query
+
+  defp check_deletion_flag(%{query_all: true} = stream, records) do
+    case Enum.find(records, &(not Map.has_key?(&1, @deleted_field))) do
+      nil ->
+        :ok
+
+      row ->
+        {:error,
+         "stream #{inspect(stream.name)} runs as queryAll but its rows carry no " <>
+           "`#{@deleted_field}` (row #{inspect(Map.get(row, "Id"))}): a deleted row would land " <>
+           "looking live. Add `#{@deleted_field}` to the stream's `select`."}
+    end
+  end
+
+  defp check_deletion_flag(_stream, _records), do: :ok
 
   # The stream's `select` is the SOQL declaration; the cursor filter is
   # appended (the declared select must not carry its own WHERE — the
