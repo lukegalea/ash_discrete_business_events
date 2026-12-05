@@ -35,9 +35,6 @@ listed under **Changed** with what a dependent has to do.
   none); without one it is refused, never guessed. A value with no digits
   at all (`N/A`, `TBD`, `none`, `-`) still gives no digest and the row
   still maps.
-- `Retention.ensure_partition!/2` can create a month whose rows already
-  sit in the DEFAULT partition (it moves them, in one transaction), and no
-  longer swallows errors.
 
 ### Added
 
@@ -103,26 +100,16 @@ listed under **Changed** with what a dependent has to do.
   the object its stream selects `FROM`.
 - `Adapters.Sync.run/1` takes `adapter_opts:`, handed to the adapter on
   every batch (Bulk 2.0: `:max_polls`, `:poll_backoff`, `:sleep`).
-- Partition maintenance: `Retention.ensure_partitions!(repo, table,
-  months_ahead: n)` keeps the current month and the next `n` months
-  partitioned (a plain function to schedule, e.g. from an Oban cron
-  worker), `Retention.ensure_partition!/3`, and
-  `Retention.Migration.partition_by_month_sql/2`, the SQL that converts
-  the codegen-created SourceRecord table into the monthly-partitioned one
-  without a hand-copied column list, to copy into a migration. The DEFAULT partition now carries the identity exclusion every
-  month partition carries (`Retention.Migration.default_exclusion_sql/1`
-  adds it to an existing table). The conversion locks the plain table
-  `ACCESS EXCLUSIVE` before it reads a row, so no landing during the
-  migration is lost (keep the migration in its DDL transaction).
-  `ensure_partitions!/3` and `ensure_partition!/2,3` take a
-  transaction-level advisory lock keyed on the table, so cron runs on
-  several nodes serialize. The `Retention.Migration` docs say to copy
-  the `*_sql` statements into a migration rather than call the package
-  from it (a migration is history, and a call would run whatever a later
-  package version returns), and why `mix ash.codegen` cannot write the
-  partitioning (Postgres refuses the temporal primary key and the
-  identity exclusion on a table partitioned by `fetched_at`, which
-  neither includes, and cannot partition a table in place).
+- **`Retention.purge_ended_before(resource_or_repo_opts, cutoff, opts)`**
+  deletes the versions of one region (`region:`) whose period ended
+  before `cutoff`, in batches (`batch_size:`, default 1000), each batch
+  in its own short transaction, and returns
+  `{:ok, %{deleted: n, batches: b}}`. It never deletes an open-ended
+  (current) version. With attribute multitenancy, `tenant:` scopes it.
+  It records a `:"retention.versions_purged"` tombstone in `ledger:`
+  first when there is anything to delete. Hosts schedule it (the README
+  has an Oban cron worker). The `:source_record` macro declares the
+  index it uses, `source_record_ended_versions_index`.
 - **A history read.** `SourceRecord.history(source, stream,
   external_id)` (the `:history` read action, with a code interface)
   returns every landed version of a record, sorted by `region`, then
@@ -137,6 +124,19 @@ listed under **Changed** with what a dependent has to do.
 
 ### Changed — what dependents must know
 
+- **The raw table is no longer partitioned** (the partitioning was never
+  released: no tag contains it). Removed: `Retention.Migration` and its
+  partition SQL, `Retention.ensure_partitions!/3`,
+  `Retention.ensure_partition!/2,3`, the DEFAULT partition's exclusion
+  helpers, and `Retention.purge_before/3` with its
+  `:"retention.partition_purged"` tombstone; use
+  `Retention.purge_ended_before/3`. Partitioning by `fetched_at` put
+  `fetched_at` into the primary key and enforced the identity only per
+  partition, so neither kept two versions of a record from overlapping,
+  and dropping a month deleted the current version of records first seen
+  in it. A host that partitioned its table from `main` rebuilds the plain
+  table its codegen snapshot describes, in a migration of its own. Every
+  host runs `mix ash.codegen` for the new index.
 - `Sync.run/1` refuses a run-wide `:region` outside the source's
   allowed regions (`ArgumentError`) instead of landing rows in a region
   the source does not declare.
