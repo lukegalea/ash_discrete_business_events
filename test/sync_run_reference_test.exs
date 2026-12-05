@@ -85,7 +85,7 @@ defmodule AshDiscreteBusinessEvents.SyncRunReferenceTest do
     run_a = "run-" <> Ecto.UUID.generate()
     run_b = "run-" <> Ecto.UUID.generate()
 
-    StrictTransport.stage([row(prefix, 0, "A"), row(prefix, 1, "B")])
+    StrictTransport.stage(%{"Account" => [row(prefix, 0, "A"), row(prefix, 1, "B")]})
     assert {:ok, first} = sync(~U[2026-03-01 10:00:00Z], sync_run: run_a)
     assert first.landed == 2
     assert first.sync_run == run_a
@@ -97,7 +97,10 @@ defmodule AshDiscreteBusinessEvents.SyncRunReferenceTest do
     end
 
     # Run B: row 0 unchanged (a no-op), row 1 changed, row 2 new.
-    StrictTransport.stage([row(prefix, 0, "A"), row(prefix, 1, "B2"), row(prefix, 2, "C")])
+    StrictTransport.stage(%{
+      "Account" => [row(prefix, 0, "A"), row(prefix, 1, "B2"), row(prefix, 2, "C")]
+    })
+
     assert {:ok, second} = sync(~U[2026-03-01 11:00:00Z], sync_run: run_b)
     assert second.landed == 2
 
@@ -124,7 +127,7 @@ defmodule AshDiscreteBusinessEvents.SyncRunReferenceTest do
   test "an integer reference works the same way" do
     prefix = id_prefix()
     run = System.unique_integer([:positive])
-    StrictTransport.stage([row(prefix, 0, "A")])
+    StrictTransport.stage(%{"Account" => [row(prefix, 0, "A")]})
 
     assert {:ok, %{landed: 1, sync_run: ^run}} = sync(~U[2026-03-01 10:00:00Z], sync_run: run)
     assert [version] = Sync.landed_versions(SourceRecord, run)
@@ -133,7 +136,7 @@ defmodule AshDiscreteBusinessEvents.SyncRunReferenceTest do
 
   test "without a reference nothing is stamped (the metadata is unchanged)" do
     prefix = id_prefix()
-    StrictTransport.stage([row(prefix, 0, "A")])
+    StrictTransport.stage(%{"Account" => [row(prefix, 0, "A")]})
 
     assert {:ok, %{sync_run: nil}} = sync(~U[2026-03-01 10:00:00Z], [])
     assert [version] = Observations.history(prefix <> "000", :run_account)
@@ -141,7 +144,7 @@ defmodule AshDiscreteBusinessEvents.SyncRunReferenceTest do
   end
 
   test "a reference that is not a string or an integer is refused before anything lands" do
-    StrictTransport.stage([row(id_prefix(), 0, "A")])
+    StrictTransport.stage(%{"Account" => [row(id_prefix(), 0, "A")]})
 
     assert {:error, %ArgumentError{message: message}} =
              sync(~U[2026-03-01 10:00:00Z], sync_run: %{id: 1})

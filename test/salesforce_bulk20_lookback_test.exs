@@ -105,7 +105,7 @@ defmodule AshDiscreteBusinessEvents.SalesforceBulk20LookbackTest do
   test "a row committed late, below the batch's largest stamp, lands on the next run" do
     prefix = id_prefix()
     early = [row(prefix, 0, 0), row(prefix, 1, 10)]
-    StrictTransport.stage(early)
+    StrictTransport.stage(%{"Account" => early})
 
     assert {:ok, first} = sync(:lookback_account, nil, ~U[2026-03-01 09:11:00.000000Z])
     assert first.landed == 2
@@ -117,7 +117,7 @@ defmodule AshDiscreteBusinessEvents.SalesforceBulk20LookbackTest do
     # Committed after the first query's snapshot, stamped before its
     # largest SystemModstamp (09:08 < 09:10).
     late = row(prefix, 2, 8)
-    StrictTransport.stage(early ++ [late])
+    StrictTransport.stage(%{"Account" => early ++ [late]})
 
     assert {:ok, second} = sync(:lookback_account, first.cursor, ~U[2026-03-01 09:20:00.000000Z])
 
@@ -131,7 +131,7 @@ defmodule AshDiscreteBusinessEvents.SalesforceBulk20LookbackTest do
 
   test "the lookback is per stream" do
     prefix = id_prefix()
-    StrictTransport.stage([row(prefix, 0, 0), row(prefix, 1, 90)])
+    StrictTransport.stage(%{"Account" => [row(prefix, 0, 0), row(prefix, 1, 90)]})
 
     assert {:ok, %{cursor: cursor}} =
              sync(:lookback_wide, nil, ~U[2026-03-01 10:31:00.000000Z])
@@ -144,13 +144,13 @@ defmodule AshDiscreteBusinessEvents.SalesforceBulk20LookbackTest do
   test "lookback 0 resumes strictly after the largest stamp (and misses a late row)" do
     prefix = id_prefix()
     early = [row(prefix, 0, 0), row(prefix, 1, 10)]
-    StrictTransport.stage(early)
+    StrictTransport.stage(%{"Account" => early})
 
     assert {:ok, first} = sync(:lookback_none, nil, ~U[2026-03-01 09:11:00.000000Z])
     assert first.cursor == %{"SystemModstamp" => stamp(10)}
     _ = served_ids()
 
-    StrictTransport.stage(early ++ [row(prefix, 2, 8)])
+    StrictTransport.stage(%{"Account" => early ++ [row(prefix, 2, 8)]})
     assert {:ok, second} = sync(:lookback_none, first.cursor, ~U[2026-03-01 09:20:00.000000Z])
     assert served_ids() == []
     assert second.landed == 0
@@ -161,7 +161,7 @@ defmodule AshDiscreteBusinessEvents.SalesforceBulk20LookbackTest do
 
     # The run resumes from 09:05; only a row stamped 09:06 is there now
     # (the row that set the earlier max has since left the result set).
-    StrictTransport.stage([row(prefix, 0, 6)])
+    StrictTransport.stage(%{"Account" => [row(prefix, 0, 6)]})
 
     assert {:ok, %{cursor: cursor}} =
              sync(:lookback_account, %{"SystemModstamp" => stamp(5)}, ~U[2026-03-01 09:20:00Z])
@@ -172,7 +172,7 @@ defmodule AshDiscreteBusinessEvents.SalesforceBulk20LookbackTest do
 
   test "a batch cut by the limit still resumes by keyset, without lookback" do
     prefix = id_prefix()
-    StrictTransport.stage(for n <- 0..4, do: row(prefix, n, n))
+    StrictTransport.stage(%{"Account" => for(n <- 0..4, do: row(prefix, n, n))})
 
     assert {:ok, %{cursor: cursor}} =
              sync(:lookback_account, nil, ~U[2026-03-01 09:20:00Z], limit: 2, max_batches: 1)
@@ -183,7 +183,7 @@ defmodule AshDiscreteBusinessEvents.SalesforceBulk20LookbackTest do
   test "an empty batch after a full one reaches back from the keyset cursor" do
     prefix = id_prefix()
     rows = for n <- 0..3, do: row(prefix, n, 10 + n)
-    StrictTransport.stage(rows)
+    StrictTransport.stage(%{"Account" => rows})
 
     # Two full batches of exactly `limit` rows, then an empty, complete one.
     assert {:ok, first} = sync(:lookback_account, nil, ~U[2026-03-01 09:20:00Z], limit: 2)
@@ -196,7 +196,7 @@ defmodule AshDiscreteBusinessEvents.SalesforceBulk20LookbackTest do
     # Committed after the run's snapshots, stamped before the last full
     # batch's largest stamp (09:12 < 09:13).
     late = row(prefix, 4, 12)
-    StrictTransport.stage(rows ++ [late])
+    StrictTransport.stage(%{"Account" => rows ++ [late]})
 
     assert {:ok, second} =
              sync(:lookback_account, first.cursor, ~U[2026-03-01 09:30:00Z], limit: 10)
@@ -207,7 +207,7 @@ defmodule AshDiscreteBusinessEvents.SalesforceBulk20LookbackTest do
 
   test "an empty, complete batch on a keyset cursor returns the plain cursor, reached back" do
     prefix = id_prefix()
-    StrictTransport.stage(for n <- 0..1, do: row(prefix, n, 10 + n))
+    StrictTransport.stage(%{"Account" => for(n <- 0..1, do: row(prefix, n, 10 + n))})
     keyset = %{"SystemModstamp" => stamp(11), "Id" => prefix <> "001"}
 
     assert {:ok, %{cursor: cursor, landed: 0}} =
@@ -217,11 +217,11 @@ defmodule AshDiscreteBusinessEvents.SalesforceBulk20LookbackTest do
     assert cursor == %{"SystemModstamp" => stamp(6)}
 
     # A quiet stream stays on the plain cursor: it does not keep reaching back.
-    StrictTransport.stage([])
+    StrictTransport.stage(%{"Account" => []})
     assert {:ok, %{cursor: ^cursor}} = sync(:lookback_account, cursor, ~U[2026-03-01 09:25:00Z])
 
     # Lookback 0: the plain cursor at the keyset's stamp.
-    StrictTransport.stage([])
+    StrictTransport.stage(%{"Account" => []})
 
     assert {:ok, %{cursor: none}} =
              sync(:lookback_none, keyset, ~U[2026-03-01 09:20:00Z], limit: 2)
