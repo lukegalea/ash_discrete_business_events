@@ -8,49 +8,49 @@ defmodule AshDiscreteBusinessEvents.Retention do
   scoped to the raw payloads; ADR 0024's platform-wide erasure is NOT
   resolved here.
 
-  ## The partition strategy
+  The raw table is a plain table, created and changed by
+  `mix ash.codegen` from the resource. Every landed version of a record
+  is a row whose period is `valid_at = [fetched_at, next observation)`;
+  the current version's period is open-ended.
 
-  The raw table is RANGE-partitioned by `fetched_at` (the observation
-  instant — §1.3's period basis), monthly (ash_postgres codegen does not
-  model partitioning, so the partitioning is migration-owned; see
-  `AshDiscreteBusinessEvents.Retention.Migration` for the helper that
-  converts the codegen-created plain table). A DEFAULT partition catches
-  everything not yet sliced. The identity (`source`, `stream`,
-  `external_id`, `region`, no two overlapping `valid_at`) is enforced by
-  an exclusion constraint WITHIN each partition — month partitions and
-  the DEFAULT alike; cross-month overlaps are precluded operationally:
-  periods are `[fetched_at, next observation)` and backdated landings are
-  refused.
+  ## Purging ended versions
 
-  ### Keeping the months sliced
+  `purge_ended_before/3` deletes the versions of one region whose period
+  ended before a cutoff (`upper(valid_at) < cutoff`), in batches, each
+  batch in its own short transaction. It never deletes an open-ended
+  version, so the current version of every record stays however long
+  ago the record was first seen and however long it has gone unchanged.
+  A record whose last version was closed without a successor loses that
+  version only once its end is before the cutoff.
 
-  `ensure_partitions!/3` is the function hosts schedule: it ensures the
-  current month and the next `months_ahead`, each with the identity
-  exclusion, and the DEFAULT's exclusion; idempotent, one transaction.
-  It takes a transaction-level advisory lock keyed on the table
-  (`pg_advisory_xact_lock`) before it looks at any month, so two nodes
-  that run the schedule at once serialize: the second waits for the
-  first to commit, then finds the months created. `ensure_partition!`
-  takes the same lock.
+  Like `erase_subject/5`, it deletes with SQL through the resource's repo
+  (neither is an Ash action, so no policy runs): a tombstone,
+  `:"retention.versions_purged"`, is recorded first, then the rows are
+  deleted. Tenancy is applied by the function (see its `:tenant`
+  option). The `:source_record` resource macro declares the index the
+  predicate uses (`source_record_ended_versions_index`, on `region` and
+  `upper(valid_at)` where the period is bounded), so `mix ash.codegen`
+  writes it into the host's migrations.
 
-  `ensure_partition!/3` does one month — and when rows of that month
-  already sit in the DEFAULT partition (a month nobody sliced in time)
-  it MOVES them into the new partition rather than failing, which is
-  what a plain `CREATE TABLE … PARTITION OF` cannot do. The
-  `ensure_partition!/2` form takes a SourceRecord resource.
+  The package owns no processes: the host schedules the purge. An Oban
+  cron worker:
 
-  A host's Oban cron worker:
-
-      defmodule MyApp.Workers.EnsureRawPartitions do
+      defmodule MyApp.Workers.PurgeEndedSourceVersions do
         use Oban.Worker, queue: :maintenance, max_attempts: 3
 
         @impl Oban.Worker
         def perform(_job) do
-          AshDiscreteBusinessEvents.Retention.ensure_partitions!(
-            MyApp.Repo,
-            "source_records",
-            months_ahead: 3
-          )
+          cutoff = DateTime.add(DateTime.utc_now(), -365, :day)
+
+          for region <- [:us, :ca] do
+            {:ok, _counts} =
+              AshDiscreteBusinessEvents.Retention.purge_ended_before(
+                MyApp.Platform.SourceRecord,
+                cutoff,
+                ledger: MyApp.Platform.Ledger,
+                region: region
+              )
+          end
 
           :ok
         end
@@ -60,22 +60,18 @@ defmodule AshDiscreteBusinessEvents.Retention do
       config :my_app, Oban,
         plugins: [
           {Oban.Plugins.Cron,
-           crontab: [{"0 3 * * *", MyApp.Workers.EnsureRawPartitions}]}
+           crontab: [{"0 3 * * *", MyApp.Workers.PurgeEndedSourceVersions}]}
         ]
 
-  ## Drop-partition purge — an explicit, audited operator action
-
-  `purge_before/3` drops whole monthly partitions older than the
-  threshold. It requires `confirmed: true` (and a region, for the
-  tombstone), counts the rows first, drops, and records ONE ledger
-  tombstone per partition — `:"retention.partition_purged"`, carrying
-  STRUCTURAL facts only (partition name, row count) — never payloads.
-  The DEFAULT partition is never dropped (mixed data; purge it by
-  erasure or by manual operation, consciously).
+  The table is not partitioned: a table partitioned by `fetched_at`
+  needs `fetched_at` in its primary key and identity, which then no
+  longer keep two versions of one record from overlapping. The README's
+  *Retention* section has the full reasoning and what partitioning
+  would need.
 
   ## Erasure-as-event
 
-  `erase_subject/4` records the tombstone FIRST —
+  `erase_subject/5` records the tombstone FIRST —
   `:"retention.subject_erased"`, subject descriptor = the erased
   subject — then deletes the subject's raw rows through the table
   machinery. The ledger's canonical payloads stay: they are
@@ -85,9 +81,9 @@ defmodule AshDiscreteBusinessEvents.Retention do
   ## Tombstones in a host's ledger
 
   `tombstone/5` is the tombstone's shape as data — the record input
-  `purge_before/3` and `erase_subject/5` write — so a host whose erasure
-  is not this module's (a crypto-shred, say) records the same fact in the
-  same vocabulary. Both actions take `:record_opts` (passed to the
+  `purge_ended_before/3` and `erase_subject/5` write — so a host whose
+  erasure is not this module's (a crypto-shred, say) records the same
+  fact in the same vocabulary. Both take `:record_opts` (passed to the
   ledger's `record!`: a multitenant host's `tenant:`, `actor:`,
   `authorize?:`) and `:context` (the row's `context` map, where a host's
   ownership or attribution rides); without them the tombstone is
@@ -102,19 +98,9 @@ defmodule AshDiscreteBusinessEvents.Retention do
   history, it re-observes the present.
   """
 
-  alias AshDiscreteBusinessEvents.Retention.Migration
-
-  # The per-partition identity exclusion (§1.3's identity, enforced
-  # within each partition).
-  @identity_exclusion "EXCLUDE USING gist (source WITH =, stream WITH =, external_id WITH =, region WITH =, valid_at WITH &&)"
-  @exclusion_suffix "_identity_excl"
-
   @table_re ~r/\A[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)?\z/
-  @month_re ~r/\A(\d{4})-(\d{2})\z/
 
-  @partition_prefix_re ~r/^(.+)_(\d{4})_(\d{2})$/
-
-  # ── the partition machinery ───────────────────────────────────────────
+  @default_batch_size 1000
 
   @doc "The raw table's name for a SourceRecord resource."
   @spec table(module()) :: String.t()
@@ -128,210 +114,213 @@ defmodule AshDiscreteBusinessEvents.Retention do
     AshPostgres.DataLayer.Info.repo(source_record)
   end
 
+  # ── purging ended versions ────────────────────────────────────────────
+
   @doc """
-  Ensures the rolling window of monthly partitions of `table` exists:
-  the month of `today` and the `months_ahead` months after it, each with
-  the per-partition identity exclusion, and the DEFAULT partition carries
-  the equivalent exclusion too. Idempotent — safe to run on every
-  deploy and on a schedule.
+  Deletes the versions of one region whose period ended before `cutoff`
+  (`upper(valid_at) < cutoff`), in batches. A version with an
+  open-ended period — the current version of a record — is never
+  deleted. Returns `{:ok, %{deleted: n, batches: b}}`, where `b` counts
+  the batches that deleted at least one row.
+
+  `target` is a SourceRecord resource (its repo, table and schema are
+  read from it) or `[repo: MyApp.Repo, table: "source_records"]` (the
+  table may be schema-qualified, `"schema.table"`).
 
   Options:
 
-    * `:months_ahead` — required, a non-negative integer.
-    * `:today` — a `Date`, default `Date.utc_today/0` (for tests; the
-      window is UTC months, matching the partition bounds).
+    * `:ledger` — required; the ledger the tombstone is recorded in.
+    * `:region` — required, an atom; only this region's versions are
+      deleted (retention is region-scoped, §6), and the tombstone is
+      recorded in it.
+    * `:batch_size` — rows per batch, a positive integer, default
+      #{@default_batch_size}. Each batch is one `DELETE` in its own
+      transaction, so locks are held briefly; batches run until one
+      deletes fewer rows than `:batch_size`. Call it outside a
+      transaction, or the batches commit together with it.
+    * `:tenant` — for a resource with attribute multitenancy: only that
+      tenant's versions are deleted. Required unless the resource's
+      multitenancy is `global?`, as for an Ash read (without it:
+      `{:error, :tenant_required}`). A resource with context
+      (schema) multitenancy is refused; pass
+      `[repo: ..., table: "<tenant schema>.<table>"]` instead.
+    * `:record_opts`, `:context`, `:residency_tag` — how the tombstone
+      is recorded (see "Tombstones in a host's ledger").
 
-  Returns one entry per month, oldest first:
-  `%{partition: "source_records_2026_10", created?: true,
-  moved_from_default: 0}` — `created?` is whether this call created the
-  partition, `moved_from_default` the rows it moved into it out of the
-  DEFAULT partition (see `ensure_partition!/3`). The whole call is one
-  transaction: on error nothing is created or moved. It holds a
-  transaction-level advisory lock keyed on the table, so concurrent
-  calls for one table (two cron nodes) run one after the other.
+  When there is anything to delete, a `:"retention.versions_purged"`
+  tombstone is recorded FIRST, carrying the table, the region and the
+  cutoff (structural facts, never payloads); when there is nothing, no
+  tombstone is recorded and nothing is deleted. A refused tombstone
+  raises and deletes nothing.
 
-  A plain function: schedule it yourself (the moduledoc shows an Oban
-  cron worker; Oban is not a dependency of this package).
-
-  `table` is validated (`[A-Za-z_][A-Za-z0-9_]*`, optionally
-  schema-qualified) and quoted; anything else raises `ArgumentError`.
+  Deletion is SQL through the repo, as for `erase_subject/5`: no Ash
+  action and no policy runs, so call it from trusted code (a scheduled
+  job), never on behalf of a user.
   """
-  @spec ensure_partitions!(module(), String.t(), keyword()) :: [
-          %{
-            partition: String.t(),
-            created?: boolean(),
-            moved_from_default: non_neg_integer()
-          }
-        ]
-  def ensure_partitions!(repo, table, opts) do
-    months_ahead = Keyword.get(opts, :months_ahead)
+  @spec purge_ended_before(module() | keyword(), DateTime.t(), keyword()) ::
+          {:ok, %{deleted: non_neg_integer(), batches: non_neg_integer()}}
+          | {:error, {:missing_option, atom()} | :tenant_required}
+  def purge_ended_before(target, %DateTime{} = cutoff, opts) when is_list(opts) do
+    batch_size = batch_size!(opts)
 
-    unless is_integer(months_ahead) and months_ahead >= 0 do
-      raise ArgumentError,
-            ":months_ahead is required and must be a non-negative integer, " <>
-              "got: #{inspect(months_ahead)}"
-    end
-
-    _ = table_parts!(table)
-    first = opts |> Keyword.get_lazy(:today, &Date.utc_today/0) |> Date.beginning_of_month()
-
-    months =
-      Enum.scan(1..months_ahead//1, first, fn _, month -> next_month(month) end)
-      |> then(&[first | &1])
-
-    {:ok, entries} =
-      repo.transaction(fn ->
-        entries = Enum.map(months, &ensure_month!(repo, table, &1))
-        ensure_default_exclusion!(repo, table)
-        entries
-      end)
-
-    entries
-  end
-
-  @doc """
-  Ensures the explicit monthly partition of `table` for `month`
-  (`~D[2026-10-01]`, any day of the month, or `"2026-10"`) exists and
-  carries the identity exclusion. Idempotent. Returns
-  `%{partition: name, created?: boolean, moved_from_default: count}`.
-
-  When the DEFAULT partition already holds rows of that month, Postgres
-  refuses a plain `CREATE TABLE … PARTITION OF`; this function moves
-  them instead — in one transaction it builds the month standalone,
-  moves the DEFAULT's rows of that range into it (ids, periods and
-  payloads unchanged, so they read back through the resource as before),
-  attaches it and adds the exclusion. If the exclusion rejects the moved
-  rows (DEFAULT had none, so overlapping periods of one identity could
-  have landed there), the transaction rolls back and the error is raised.
-
-  Does not touch the DEFAULT partition's own exclusion; use
-  `ensure_partitions!/3` (or `Retention.Migration.default_exclusion/1`)
-  for that.
-  """
-  @spec ensure_partition!(module(), String.t(), String.t() | Date.t()) :: %{
-          partition: String.t(),
-          created?: boolean(),
-          moved_from_default: non_neg_integer()
-        }
-  def ensure_partition!(repo, table, month) do
-    {:ok, entry} = repo.transaction(fn -> ensure_month!(repo, table, month) end)
-    entry
-  end
-
-  @doc """
-  `ensure_partition!/3` for a SourceRecord resource's own repo and table.
-  Ensures an explicit monthly partition exists for `month`
-  (`~D[2026-10-01]`, any day, or `"2026-10"`) and carries the identity
-  exclusion. Idempotent; returns `:ok`. The DEFAULT partition already
-  exists and needs no ensuring.
-  """
-  @spec ensure_partition!(module(), String.t() | Date.t()) :: :ok
-  def ensure_partition!(source_record, month) do
-    _ = ensure_partition!(repo(source_record), table(source_record), month)
-    :ok
-  end
-
-  # ── drop-partition purge (the audited operator action) ────────────────
-
-  @doc """
-  Drops whole monthly partitions whose period ends at or before
-  `before`, recording one ledger tombstone per dropped partition.
-
-  Options (all required unless noted):
-
-    * `:before` — the retention threshold; partitions ending at/before
-      it are dropped (a partition `[from, to)` is droppable when
-      `to <= before`).
-    * `:region` — the tombstone's region (retention is region-scoped, §6).
-    * `:confirmed` — MUST be `true`: this is a destructive, explicit
-      operator action; the default (nil) refuses.
-    * `:record_opts`, `:context`, `:residency_tag` — optional; how the
-      tombstones are recorded (see "Tombstones in a host's ledger").
-
-  Returns `{:ok, %{dropped: [partition names], rows: total dropped,
-  tombstones: n}}`. The DEFAULT partition is never dropped.
-  """
-  @spec purge_before(module(), module(), keyword()) ::
-          {:ok, %{dropped: [String.t()], rows: non_neg_integer(), tombstones: non_neg_integer()}}
-          | {:error, :unconfirmed | {:missing_option, atom()}}
-  def purge_before(source_record, ledger, opts) do
-    if is_list(opts) and Keyword.get(opts, :confirmed) == true do
-      purge_before_confirmed(source_record, ledger, opts)
-    else
-      {:error, :unconfirmed}
-    end
-  end
-
-  defp purge_before_confirmed(source_record, ledger, opts) do
-    with {:ok, before} <- fetch_opt(opts, :before),
-         {:ok, region} <- fetch_opt(opts, :region) do
-      source_record
-      |> droppable_partitions(before)
-      |> Enum.reduce({:ok, %{dropped: [], rows: 0, tombstones: 0}}, fn partition, acc ->
-        {:ok, %{dropped: dropped, rows: rows, tombstones: tombstones}} = acc
-        count = partition_rows(source_record, partition)
-
-        drop_partition(source_record, partition)
-
+    with {:ok, ledger} <- fetch_opt(opts, :ledger),
+         {:ok, region} <- fetch_opt(opts, :region),
+         :ok <- region!(region),
+         {:ok, scope} <- purge_scope(target, region, cutoff, opts) do
+      if ended_versions?(scope) do
         record_tombstone(
           ledger,
           region,
-          :"retention.partition_purged",
-          partition_name(partition),
+          :"retention.versions_purged",
+          scope.name,
           %{
-            "partition" => partition_name(partition),
-            "rows" => count
+            "table" => scope.name,
+            "region" => to_string(region),
+            "ended_before" => DateTime.to_iso8601(cutoff)
           },
           opts
         )
 
-        {:ok,
-         %{
-           dropped: dropped ++ [partition_name(partition)],
-           rows: rows + count,
-           tombstones: tombstones + 1
-         }}
-      end)
+        purge_batches(scope, batch_size, %{deleted: 0, batches: 0})
+      else
+        {:ok, %{deleted: 0, batches: 0}}
+      end
     end
   end
 
-  @doc "The droppable monthly partitions: explicit (not DEFAULT) partitions ending at/before `before`."
-  @spec droppable_partitions(module(), DateTime.t()) :: [String.t()]
-  def droppable_partitions(source_record, before) do
-    source_record
-    |> partition_tables()
-    |> Enum.filter(fn name ->
-      case partition_month(name) do
-        nil -> false
-        month -> Date.compare(next_month(month), DateTime.to_date(before)) != :gt
-      end
-    end)
+  def purge_ended_before(_target, cutoff, opts) when is_list(opts) do
+    raise ArgumentError, "the cutoff must be a DateTime, got: #{inspect(cutoff)}"
   end
 
-  defp partition_tables(source_record) do
-    repo = repo(source_record)
-    table = table(source_record)
+  defp batch_size!(opts) do
+    case Keyword.get(opts, :batch_size, @default_batch_size) do
+      size when is_integer(size) and size > 0 ->
+        size
 
-    %{rows: rows} =
-      repo.query!(
-        "SELECT c.relname FROM pg_class c " <>
-          "JOIN pg_inherits i ON c.oid = i.inhrelid " <>
-          "JOIN pg_class p ON p.oid = i.inhparent " <>
-          "WHERE p.relname = $1",
-        [table]
+      other ->
+        raise ArgumentError, ":batch_size must be a positive integer, got: #{inspect(other)}"
+    end
+  end
+
+  defp region!(region) when is_atom(region) and not is_nil(region), do: :ok
+
+  defp region!(region) do
+    raise ArgumentError, ":region must be an atom, got: #{inspect(region)}"
+  end
+
+  # The table, the repo, and the WHERE clause with its params that every
+  # statement of one purge shares: `$1` is the region, `$2` the cutoff,
+  # and `$3` the tenant column's value when there is one.
+  defp purge_scope(target, region, cutoff, opts) when is_list(target) do
+    if Keyword.has_key?(opts, :tenant) do
+      raise ArgumentError,
+            ":tenant needs a resource; with [repo:, table:] name the tenant's table instead"
+    end
+
+    with {:ok, repo} <- fetch_opt(target, :repo),
+         {:ok, table} <- fetch_opt(target, :table) do
+      parts = table_parts!(table)
+      {:ok, scope(repo, qualify(parts, parts.name), table, [to_string(region), cutoff], nil)}
+    end
+  end
+
+  defp purge_scope(resource, region, cutoff, opts) when is_atom(resource) do
+    parts = %{schema: AshPostgres.DataLayer.Info.schema(resource), name: table(resource)}
+
+    with {:ok, tenant} <- tenant_filter(resource, Keyword.get(opts, :tenant)) do
+      qualified = qualify(parts, parts.name)
+      {:ok, scope(repo(resource), qualified, parts.name, [to_string(region), cutoff], tenant)}
+    end
+  end
+
+  @ended_where "region = $1 AND NOT upper_inf(valid_at) AND upper(valid_at) < $2"
+
+  defp scope(repo, qualified, name, params, nil) do
+    %{repo: repo, table: qualified, name: name, where: @ended_where, params: params}
+  end
+
+  defp scope(repo, qualified, name, params, {column, value}) do
+    %{
+      repo: repo,
+      table: qualified,
+      name: name,
+      where: @ended_where <> " AND #{quote_ident(column)} = $3",
+      params: params ++ [value]
+    }
+  end
+
+  # Mirrors Ash's attribute multitenancy for a read: the tenant goes
+  # through `Ash.ToTenant` and the resource's `parse_attribute`, and is
+  # required unless the multitenancy is `global?`. `{:ok, nil}` means no
+  # tenant column to filter on.
+  defp tenant_filter(resource, tenant) do
+    case Ash.Resource.Info.multitenancy_strategy(resource) do
+      nil ->
+        {:ok, nil}
+
+      :context ->
+        raise ArgumentError,
+              "#{inspect(resource)} uses context multitenancy; pass " <>
+                "[repo: ..., table: \"<tenant schema>.<table>\"] instead of the resource"
+
+      :attribute when is_nil(tenant) ->
+        if Ash.Resource.Info.multitenancy_global?(resource),
+          do: {:ok, nil},
+          else: {:error, :tenant_required}
+
+      :attribute ->
+        {:ok, tenant_column(resource, tenant)}
+    end
+  end
+
+  defp tenant_column(resource, tenant) do
+    name = Ash.Resource.Info.multitenancy_attribute(resource)
+    attribute = Ash.Resource.Info.attribute(resource, name)
+    {m, f, a} = Ash.Resource.Info.multitenancy_parse_attribute(resource)
+    value = apply(m, f, [Ash.ToTenant.to_tenant(tenant, resource) | a])
+
+    with {:ok, cast} <- Ash.Type.cast_input(attribute.type, value, attribute.constraints),
+         {:ok, dumped} <- Ash.Type.dump_to_native(attribute.type, cast, attribute.constraints) do
+      {to_string(attribute.source), dumped}
+    else
+      _ ->
+        raise ArgumentError,
+              "tenant #{inspect(tenant)} is not a valid #{inspect(name)} for #{inspect(resource)}"
+    end
+  end
+
+  defp ended_versions?(scope) do
+    %{rows: [[found?]]} =
+      scope.repo.query!(
+        "SELECT EXISTS (SELECT 1 FROM #{scope.table} WHERE #{scope.where})",
+        scope.params
       )
 
-    Enum.map(rows, fn [name] -> name end)
+    found?
   end
 
-  defp partition_rows(source_record, partition) do
-    %{rows: [[count]]} = repo(source_record).query!("SELECT count(*) FROM #{partition}")
-    count
-  end
+  # One DELETE per batch, each in its own transaction. The batch is
+  # picked by the scope's predicate (served by the ended-versions index)
+  # and deleted by primary key; rows another purge has locked are
+  # skipped, so two purges running at once split the work.
+  defp purge_batches(scope, batch_size, acc) do
+    sql =
+      "WITH batch AS (SELECT id, valid_at FROM #{scope.table} WHERE #{scope.where} " <>
+        "LIMIT $#{length(scope.params) + 1} FOR UPDATE SKIP LOCKED) " <>
+        "DELETE FROM #{scope.table} AS t USING batch " <>
+        "WHERE t.id = batch.id AND t.valid_at = batch.valid_at"
 
-  defp drop_partition(source_record, partition) do
-    repo(source_record).query!("DROP TABLE #{partition}")
-    :ok
+    {:ok, %{num_rows: deleted}} =
+      scope.repo.transaction(fn -> scope.repo.query!(sql, scope.params ++ [batch_size]) end)
+
+    acc =
+      if deleted > 0,
+        do: %{deleted: acc.deleted + deleted, batches: acc.batches + 1},
+        else: acc
+
+    if deleted < batch_size,
+      do: {:ok, acc},
+      else: purge_batches(scope, batch_size, acc)
   end
 
   # ── erasure-as-event ──────────────────────────────────────────────────
@@ -343,7 +332,7 @@ defmodule AshDiscreteBusinessEvents.Retention do
   table machinery. Returns `{:ok, %{deleted: n}}`.
 
   `opts`: `:record_opts`, `:context` and `:residency_tag`, as for
-  `purge_before/3`.
+  `purge_ended_before/3`.
 
   The honesty note: this is LOCAL retention. The source still holds its
   data; the next sync re-lands the subject's current state as NEW
@@ -372,7 +361,7 @@ defmodule AshDiscreteBusinessEvents.Retention do
 
   # ── tombstones ────────────────────────────────────────────────────────
 
-  @tombstone_kinds [:"retention.partition_purged", :"retention.subject_erased"]
+  @tombstone_kinds [:"retention.versions_purged", :"retention.subject_erased"]
 
   @doc "The tombstone event kinds."
   @spec tombstone_kinds() :: [atom()]
@@ -381,8 +370,8 @@ defmodule AshDiscreteBusinessEvents.Retention do
   @doc """
   A tombstone's `record` input: `kind` (one of `tombstone_kinds/0`) about
   `subject_external_id` in `region`, carrying `data` — which must be
-  structural facts only (partition names, row counts, subject
-  descriptors), never payloads.
+  structural facts only (table names, cutoffs, subject descriptors),
+  never payloads.
 
   Options:
 
@@ -421,8 +410,8 @@ defmodule AshDiscreteBusinessEvents.Retention do
   defp put_present(map, key, value), do: Map.put(map, key, value)
 
   # The ledger's native answer to GDPR: a tombstone row records THAT a
-  # purge/erasure happened, with structural facts only — partition
-  # names, row counts, the subject descriptor — never payloads.
+  # purge/erasure happened, with structural facts only — table names,
+  # cutoffs, the subject descriptor — never payloads.
   defp record_tombstone(ledger, region, kind, subject_external_id, data, opts) do
     kind
     |> tombstone(
@@ -434,17 +423,12 @@ defmodule AshDiscreteBusinessEvents.Retention do
     |> ledger.record!(Keyword.get(opts, :record_opts, []))
   end
 
-  # ── partition naming/bounds/catalog ───────────────────────────────────
-
-  # Postgres truncates identifiers longer than this SILENTLY, which would
-  # make every catalog check on a derived name miss — so a derived name
-  # that does not fit is refused instead.
-  @max_identifier_bytes 63
+  # ── table names ───────────────────────────────────────────────────────
 
   @doc false
   # The validated parts of a table name: unqualified or `schema.table`,
-  # plain identifiers only (these end up in DDL, which cannot be bound as
-  # parameters).
+  # plain identifiers only (they end up in SQL, where a table name cannot
+  # be bound as a parameter).
   @spec table_parts!(term()) :: %{schema: String.t() | nil, name: String.t()}
   def table_parts!(table) when is_binary(table) do
     if Regex.match?(@table_re, table) do
@@ -464,8 +448,7 @@ defmodule AshDiscreteBusinessEvents.Retention do
   end
 
   @doc false
-  # `"schema"."relname"` / `"relname"`, quoted, for a relation living next
-  # to `parts`' table (same schema).
+  # `"schema"."relname"` / `"relname"`, quoted.
   @spec qualify(%{schema: String.t() | nil, name: String.t()}, String.t()) :: String.t()
   def qualify(%{schema: nil}, relname), do: quote_ident(relname)
   def qualify(%{schema: schema}, relname), do: quote_ident(schema) <> "." <> quote_ident(relname)
@@ -473,285 +456,6 @@ defmodule AshDiscreteBusinessEvents.Retention do
   @doc false
   @spec quote_ident(String.t()) :: String.t()
   def quote_ident(name), do: ~s("#{String.replace(name, ~s("), ~s(""))}")
-
-  @doc false
-  # A relation/constraint name derived from the table's: refused when it
-  # would not fit Postgres' identifier limit.
-  @spec derived_name!(String.t()) :: String.t()
-  def derived_name!(name) do
-    if byte_size(name) > @max_identifier_bytes do
-      raise ArgumentError,
-            "derived name #{inspect(name)} exceeds Postgres' #{@max_identifier_bytes}-byte " <>
-              "identifier limit; use a shorter table name"
-    end
-
-    name
-  end
-
-  @doc false
-  @spec identity_exclusion() :: String.t()
-  def identity_exclusion, do: @identity_exclusion
-
-  @doc false
-  @spec identity_exclusion_name(String.t()) :: String.t()
-  def identity_exclusion_name(relname), do: derived_name!(relname <> @exclusion_suffix)
-
-  @doc false
-  # A month's partition: its (unqualified and quoted-qualified) name, its
-  # identity exclusion's name, and its bounds as explicit-UTC literals
-  # (`lower`/`upper`, and the `for_values` clause built from them).
-  @spec month_partition!(String.t(), String.t() | Date.t()) :: %{
-          name: String.t(),
-          qualified: String.t(),
-          exclusion: String.t(),
-          first: Date.t(),
-          lower: String.t(),
-          upper: String.t(),
-          for_values: String.t()
-        }
-  def month_partition!(table, month) do
-    parts = table_parts!(table)
-    first = parse_month!(month)
-    suffix = "#{first.year}_#{String.pad_leading(Integer.to_string(first.month), 2, "0")}"
-    name = derived_name!(parts.name <> "_" <> suffix)
-    lower = utc_bound(first)
-    upper = utc_bound(next_month(first))
-
-    %{
-      name: name,
-      qualified: qualify(parts, name),
-      exclusion: identity_exclusion_name(name),
-      first: first,
-      lower: lower,
-      upper: upper,
-      for_values: "FOR VALUES FROM (#{lower}) TO (#{upper})"
-    }
-  end
-
-  # Explicit UTC, whatever the session's TimeZone (a timestamptz literal
-  # without an offset would be read in the session zone).
-  defp utc_bound(%Date{} = date), do: "'#{Date.to_iso8601(date)} 00:00:00+00'"
-
-  defp parse_month!(%Date{} = date), do: Date.beginning_of_month(date)
-
-  defp parse_month!(month) when is_binary(month) do
-    with [_, year, mon] <- Regex.run(@month_re, month),
-         {:ok, first} <- Date.new(String.to_integer(year), String.to_integer(mon), 1) do
-      first
-    else
-      _ -> raise ArgumentError, "invalid month #{inspect(month)}: expected \"YYYY-MM\" or a Date"
-    end
-  end
-
-  defp parse_month!(month) do
-    raise ArgumentError, "invalid month #{inspect(month)}: expected \"YYYY-MM\" or a Date"
-  end
-
-  defp next_month(%Date{year: y, month: 12}), do: Date.new!(y + 1, 1, 1)
-  defp next_month(%Date{year: y, month: m}), do: Date.new!(y, m + 1, 1)
-
-  defp partition_month(name) do
-    case Regex.run(@partition_prefix_re, name) do
-      [_, _prefix, y, m] -> Date.new!(String.to_integer(y), String.to_integer(m), 1)
-      _ -> nil
-    end
-  end
-
-  defp partition_name(partition), do: partition
-
-  # ── the runtime catalog machinery ─────────────────────────────────────
-  #
-  # Every "does it exist already?" is a catalog lookup (pg_class,
-  # pg_inherits, pg_partitioned_table, pg_constraint) — never a rescued
-  # error, so a real failure (a lock timeout, a violated exclusion while
-  # moving rows, a permission) surfaces instead of passing for
-  # idempotence.
-
-  defp ensure_month!(repo, table, month) do
-    parts = table_parts!(table)
-    part = month_partition!(table, month)
-    parent = qualify(parts, parts.name)
-    parent_oid = partitioned_oid!(repo, table, parent)
-    lock_maintenance!(repo, parent_oid)
-    child_oid = regclass_oid(repo, part.qualified)
-
-    {created?, moved} =
-      cond do
-        child_oid == nil ->
-          {true, create_month!(repo, parent, parent_oid, part)}
-
-        attached?(repo, child_oid, parent_oid) ->
-          {false, 0}
-
-        true ->
-          raise ArgumentError,
-                "relation #{part.qualified} exists but is not a partition of #{parent}"
-      end
-
-    ensure_exclusion!(repo, part.qualified, part.exclusion)
-    %{partition: part.name, created?: created?, moved_from_default: moved}
-  end
-
-  # Two nodes running the schedule at once would both find a month
-  # missing and race to create it (and to move DEFAULT's rows). A
-  # transaction-level advisory lock keyed on the table serializes them:
-  # the second waits for the first's transaction, then finds the month
-  # created. Re-taking it within one transaction (every month of
-  # `ensure_partitions!/3`) only stacks; the commit or rollback releases it.
-  defp lock_maintenance!(repo, parent_oid) do
-    repo.query!("SELECT pg_advisory_xact_lock($1)", [maintenance_lock_key(parent_oid)])
-    :ok
-  end
-
-  @doc false
-  # The advisory lock key of a partitioned table's maintenance: the first
-  # 64 bits of SHA-256 over a fixed namespace and the table's oid, so
-  # every spelling of the table's name takes the same lock.
-  @spec maintenance_lock_key(non_neg_integer()) :: integer()
-  def maintenance_lock_key(table_oid) when is_integer(table_oid) do
-    <<key::signed-64, _rest::binary>> =
-      :crypto.hash(
-        :sha256,
-        "ash_discrete_business_events.partitions:" <> Integer.to_string(table_oid)
-      )
-
-    key
-  end
-
-  # Creating the month while DEFAULT already holds rows of it: Postgres
-  # refuses `CREATE TABLE … PARTITION OF … FOR VALUES …` (and a plain
-  # ATTACH) when the DEFAULT partition contains rows the new partition
-  # would own — its updated partition constraint would be violated. So the
-  # month is built standalone, the DEFAULT's rows of that range are
-  # moved into it with ONE data-modifying CTE (DELETE … RETURNING feeding
-  # the INSERT: no row can be lost or duplicated between the two), and the
-  # finished table is ATTACHed — the attach-time scan of DEFAULT then
-  # finds nothing in range. DEFAULT is locked ACCESS EXCLUSIVE first (what
-  # ATTACH would take anyway, here taken up front so no lock upgrade can
-  # deadlock and no landing can slip a row into the range mid-move). The
-  # caller's transaction makes the whole thing atomic: any failure
-  # (including the exclusion rejecting rows that DEFAULT, which had no
-  # exclusion, let overlap) rolls the new table and the move back.
-  defp create_month!(repo, parent, parent_oid, part) do
-    default = default_partition(repo, parent_oid)
-    if default, do: repo.query!("LOCK TABLE #{default} IN ACCESS EXCLUSIVE MODE")
-
-    # No INCLUDING IDENTITY: an attached partition takes its identity
-    # columns from the parent and cannot carry its own.
-    repo.query!(
-      "CREATE TABLE #{part.qualified} (LIKE #{parent} " <>
-        "INCLUDING DEFAULTS INCLUDING GENERATED INCLUDING STORAGE INCLUDING COMMENTS)"
-    )
-
-    moved = if default, do: move_from_default!(repo, parent_oid, default, part), else: 0
-
-    repo.query!("ALTER TABLE #{parent} ATTACH PARTITION #{part.qualified} #{part.for_values}")
-    moved
-  end
-
-  # The column list is read from the catalog (the parent's non-dropped,
-  # non-generated columns): it survives columns a host adds to the
-  # resource, and excludes generated columns, which cannot be inserted.
-  defp move_from_default!(repo, parent_oid, default, part) do
-    %{rows: [[columns]]} =
-      repo.query!(
-        "SELECT string_agg(quote_ident(attname), ', ' ORDER BY attnum) FROM pg_attribute " <>
-          "WHERE attrelid = $1 AND attnum > 0 AND NOT attisdropped AND attgenerated = ''",
-        [parent_oid]
-      )
-
-    %{num_rows: moved} =
-      repo.query!(
-        "WITH moved AS (DELETE FROM #{default} " <>
-          "WHERE fetched_at >= #{part.lower} AND fetched_at < #{part.upper} RETURNING #{columns}) " <>
-          "INSERT INTO #{part.qualified} (#{columns}) SELECT #{columns} FROM moved"
-      )
-
-    moved
-  end
-
-  # The identity is per partition: the same source/stream/external_id/region
-  # cannot hold two overlapping periods WITHIN a partition. (Cross-month
-  # overlaps are precluded operationally — periods are sequential and
-  # backdated landings are refused.)
-  defp ensure_exclusion!(repo, qualified, constraint) do
-    relation_oid = regclass_oid(repo, qualified)
-
-    %{rows: rows} =
-      repo.query!("SELECT 1 FROM pg_constraint WHERE conrelid = $1 AND conname = $2", [
-        relation_oid,
-        constraint
-      ])
-
-    if rows == [] do
-      repo.query!(
-        "ALTER TABLE #{qualified} ADD CONSTRAINT #{quote_ident(constraint)} #{@identity_exclusion}"
-      )
-    end
-
-    :ok
-  end
-
-  defp ensure_default_exclusion!(repo, table) do
-    parts = table_parts!(table)
-    parent_oid = partitioned_oid!(repo, table, qualify(parts, parts.name))
-
-    # The guarded SQL is the migration helper's: one definition of the
-    # DEFAULT's exclusion, whether a migration or the scheduler adds it.
-    if default_partition(repo, parent_oid) do
-      Enum.each(Migration.default_exclusion_sql(table), &repo.query!/1)
-    end
-
-    :ok
-  end
-
-  defp partitioned_oid!(repo, table, parent) do
-    case repo.query!(
-           "SELECT oid, pg_get_partkeydef(oid) FROM pg_class WHERE oid = to_regclass($1)",
-           [
-             parent
-           ]
-         ) do
-      %{rows: []} ->
-        raise ArgumentError, "table #{inspect(table)} does not exist"
-
-      %{rows: [[oid, "RANGE (fetched_at)"]]} ->
-        oid
-
-      %{rows: [[_oid, _other]]} ->
-        raise ArgumentError, "table #{inspect(table)} is not RANGE-partitioned by (fetched_at)"
-    end
-  end
-
-  defp regclass_oid(repo, qualified) do
-    %{rows: [[oid]]} = repo.query!("SELECT to_regclass($1)::oid", [qualified])
-    oid
-  end
-
-  defp attached?(repo, child_oid, parent_oid) do
-    %{rows: [[attached]]} =
-      repo.query!(
-        "SELECT EXISTS (SELECT 1 FROM pg_inherits WHERE inhrelid = $1 AND inhparent = $2)",
-        [child_oid, parent_oid]
-      )
-
-    attached
-  end
-
-  # The DEFAULT partition's (quoted, schema-qualified when needed) name,
-  # or nil when the table has none.
-  defp default_partition(repo, parent_oid) do
-    case repo.query!("SELECT partdefid FROM pg_partitioned_table WHERE partrelid = $1", [
-           parent_oid
-         ]) do
-      %{rows: [[oid]]} when oid != 0 ->
-        %{rows: [[name]]} = repo.query!("SELECT $1::oid::regclass::text", [oid])
-        name
-
-      _ ->
-        nil
-    end
-  end
 
   defp fetch_opt(opts, key) do
     case Keyword.fetch(opts, key) do

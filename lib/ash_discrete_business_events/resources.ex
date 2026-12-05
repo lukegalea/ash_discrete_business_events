@@ -33,7 +33,14 @@ defmodule AshDiscreteBusinessEvents.Resources do
   The temporal raw-landing layer (§1.3). See
   `AshDiscreteBusinessEvents.SourceRecord`. The host declares the
   resource's base (`use Ash.Resource`, domain, data layer, `postgres`
-  block) and the macro emits everything else.
+  block with the table and repo) and the macro emits everything else,
+  including one custom index, `source_record_ended_versions_index`:
+  `(region, upper(valid_at))` over the versions whose period has ended,
+  which serves `AshDiscreteBusinessEvents.Retention.purge_ended_before/3`.
+  Run `mix ash.codegen` after upgrading to get it into a migration. Its
+  name is fixed (AshPostgres needs an explicit name for an index on an
+  expression, and the macro cannot see the host's table name), and index
+  names are unique per schema: keep one SourceRecord table per schema.
 
   ## `:ledger`
 
@@ -227,6 +234,20 @@ defmodule AshDiscreteBusinessEvents.Resources do
         # superseded observations share the key across non-overlapping
         # periods, which is exactly the history the layer preserves.
         identity :unique_observation, [:source, :stream, :external_id, :region]
+      end
+
+      # Retention (`Retention.purge_ended_before/3`) deletes the versions
+      # of one region whose period ended before a cutoff:
+      # `region = $r AND NOT upper_inf(valid_at) AND upper(valid_at) < $c`.
+      # This partial index serves that predicate and leaves out the
+      # current (open-ended) version of every record. Declared here, so
+      # `mix ash.codegen` writes it into the host's migrations.
+      postgres do
+        custom_indexes do
+          index [:region, "upper(valid_at)"],
+            name: "source_record_ended_versions_index",
+            where: "NOT upper_inf(valid_at)"
+        end
       end
 
       actions do
