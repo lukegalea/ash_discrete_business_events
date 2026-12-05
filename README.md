@@ -238,6 +238,12 @@ The macro emits the temporal raw layer (design §1.3):
 - **As-of reads**: `SourceRecord.at(source, stream, external_id, region,
   as_of)` answers *what did the source say at T* as an index-backed
   containment read, not a replay.
+- **History reads**: `SourceRecord.history(source, stream, external_id)`
+  returns every landed version of a record, oldest period first, the
+  current one last; `%{region: region}` as the fourth argument narrows to
+  one region's record. It is an Ash read (`:history`), so the host's
+  policies and tenancy narrow it as they narrow every other read: read
+  history through it, not by querying the table.
 
 ```elixir
 {:ok, landed} =
@@ -255,6 +261,11 @@ The macro emits the temporal raw layer (design §1.3):
 # What did the source say on Oct 1?
 MyApp.Ingestion.SourceRecord.at(:salesforce, :opportunity, "0065f000003Xy7ZAAS",
   :us, ~U[2026-10-01 16:00:00.000000Z]
+)
+
+# Every version it went through, in landing order
+MyApp.Ingestion.SourceRecord.history!(:salesforce, :opportunity, "0065f000003Xy7ZAAS",
+  %{region: :us}
 )
 ```
 
@@ -634,11 +645,10 @@ trusted source code. The adapter must support it
 (`supports_initial_window?/0`; `SalesforceBulk20` does), or the host does
 not compile.
 
-**A region per record.** A stream lands in its source's one `region`
-unless a `region_resolver` applies: a `{module, function, args}` in the
-host called with each raw row, returning `{:ok, region}` for `region` or
-one of the source's `regions`, or `{:error, reason}`. Declare it on the
-source for every stream:
+**A region per record.** A source lands in its one `region` unless it
+declares a `region_resolver`, a `{module, function, args}` in the host
+called with each raw row, returning `{:ok, region}` for `region` or one
+of the source's `regions`, or `{:error, reason}`:
 
 ```elixir
 source :salesforce do
@@ -650,37 +660,13 @@ source :salesforce do
 end
 ```
 
-or on the one stream that needs it, so the object stays in its source
-(the source name is part of every downstream identity) and the source's
-other streams land in `region`:
-
-```elixir
-source :salesforce do
-  adapter AshDiscreteBusinessEvents.Adapters.SalesforceBulk20
-  region :us
-  regions [:ca]
-
-  stream :account do
-    select "SELECT Id, Name, BillingCountry, SystemModstamp FROM Account"
-    region_resolver {MyApp.Residency, :region_of, []}
-  end
-
-  stream :opportunity do
-    select "SELECT Id, Name, AccountId, SystemModstamp FROM Opportunity"
-  end
-end
-```
-
-A stream's `region_resolver` wins over the source's. `regions` are the
-source's alone: a stream's resolver narrows its own answers, and every
-answer is admitted against the source's `region` and `regions`. Each
-admitted row lands in its own region, tagged with that region's name. A
-row whose resolver errors, or names a region the source does not allow,
-is refused: it lands nowhere, never under a default, and the sync summary
-reports it in `refused` (`%{external_id:, reason:}`). `regions` that no
-resolver can use are a compile error. A run-wide `region:` passed to
-`Sync.run/1` is refused on a stream with a resolver, and must otherwise
-be one of the allowed regions.
+Each admitted row lands in its own region, tagged with that region's
+name. A row whose resolver errors, or names a region the source does not
+allow, is refused: it lands nowhere, never under a default, and the sync
+summary reports it in `refused` (`%{external_id:, reason:}`). `regions`
+without a resolver are a compile error. A run-wide `region:` passed to
+`Sync.run/1` is refused on a source with a resolver, and must otherwise
+be one of the source's allowed regions.
 
 **Deleted and archived rows.** A plain `query` returns neither deleted
 rows nor archived activity records. Declare the stream `query_all true`
@@ -764,14 +750,42 @@ and keeps the reference of the run that landed it, so the versions
 stamped with a reference are exactly the versions that run landed.
 
 **Testing a stream.** `Adapters.SalesforceBulk20.StrictTransport` is a
-public fixture transport: `stage/2` rows in the test process, pass
+public fixture transport: a host tests its streams against it alone,
+with no SOQL parser and no Elixir twin of a stream's window of its own.
+`stage/2` rows per sObject in the test process, pass
 `transport: StrictTransport`, and it answers the adapter's SOQL as an
-org would — the cursor and keyset conditions, simple `WHERE`
-comparisons (`=`, `!=`, `AND`, `OR`) or predicates you register,
-`query` versus `queryAll` (`IsDeleted`/`IsArchived` rows), `ORDER BY`,
-`LIMIT`, field projection, quoted CSV in result pages (`page_size:`) and
-jobs that stay in progress (`polls_before_complete:`). It refuses a query
-of any other shape.
+org would:
+
+```elixir
+StrictTransport.stage(
+  %{"Account" => account_rows, "Contact" => contact_rows},
+  today: ~D[2026-03-02],
+  strict_fields: true
+)
+```
+
+- **Rows per object.** A query is answered from the rows staged under its
+  `FROM` object; an object nothing is staged under is refused as
+  Salesforce refuses an unknown sObject on job create
+  (`{:error, {:job_create_failed, 400, [%{"errorCode" => "INVALID_TYPE", …}]}}`).
+- **`WHERE`.** The cursor and keyset conditions, comparisons (`=`, `!=`,
+  `<`, `<=`, `>`, `>=`) against strings, numbers, dates, datetimes,
+  `true`/`false` and `null`, `Field = LAST_N_DAYS:n` evaluated against
+  the staged `today:` (UTC; refused when none is staged, the clock is
+  never read), `NOT`, `AND`/`OR` and nested parentheses. As in SOQL, `AND`
+  and `OR` at one level need parentheses: an unparenthesised mix is
+  refused as malformed. Predicates registered with `conditions:` answer
+  the conditions the transport cannot evaluate (`LIKE`, `IN`, …); any
+  other condition is refused, never ignored.
+- **`strict_fields: true`.** A selected or filtered field that none of
+  the object's staged rows has (or that `fields:` does not declare) is
+  refused as `INVALID_FIELD` (`No such column 'Foo' on entity
+  'Account'`). An object staged with no rows must declare its `fields:`.
+  Without it, a missing field is empty.
+- `query` versus `queryAll` (`IsDeleted`/`IsArchived` rows), `ORDER BY`,
+  `LIMIT`, field projection, quoted CSV in result pages (`page_size:`)
+  and jobs that stay in progress (`polls_before_complete:`). It refuses
+  a query of any other shape.
 
 ### The fixture corpus (§8's honest demo input)
 
@@ -901,32 +915,62 @@ Explicitly does NOT resolve ADR 0024 platform-wide.
 
 **The partitioned raw layer**: SourceRecord's table is RANGE-partitioned
 by `fetched_at` (the observation instant — §1.3's period basis),
-monthly. ash_postgres codegen does not model partitioning, so after the
+monthly. ash_postgres codegen cannot write the partitioning: Postgres
+refuses the temporal primary key `(id, valid_at WITHOUT OVERLAPS)` and
+the identity exclusion on a table partitioned by `fetched_at`, which
+neither includes, and cannot partition a table in place. So after the
 codegen migration has created the plain table from the resource, a
 migration of the host's converts it — from the table codegen wrote, no
-hand-copied column list:
+hand-copied column list. Print its SQL once, from `iex -S mix`:
+
+```elixir
+"source_records"
+|> AshDiscreteBusinessEvents.Retention.Migration.partition_by_month_sql(
+  months: ["2026-12", "2027-01"]
+)
+|> Enum.each(&IO.puts(&1 <> "\n"))
+```
+
+and copy each statement into the migration:
 
 ```elixir
 defmodule MyApp.Repo.Migrations.PartitionSourceRecords do
   use Ecto.Migration
 
+  # Copied from Retention.Migration.partition_by_month_sql/2; do not regenerate.
   def up do
-    AshDiscreteBusinessEvents.Retention.Migration.partition_by_month(
-      "source_records",
-      months: ["2026-12", "2027-01"]
-    )
+    execute(~S"""
+    DO $do$
+    …
+    $do$
+    """)
+
+    execute(~S"""
+    LOCK TABLE "source_records" IN ACCESS EXCLUSIVE MODE
+    """)
+
+    # … every statement it printed, in order
   end
 
   def down, do: raise(Ecto.MigrationError, "partitioning is not reversed automatically")
 end
 ```
 
+Copy the SQL rather than calling the package from the migration: a
+migration is history and must run the same way on a database created
+later, while a call runs whatever SQL the package version installed then
+returns (a fix or a rename changes the old migration; a removed function
+stops it compiling). The `execute/1` wrappers (`partition_by_month/2`,
+`default_exclusion/1`, `drop_default_exclusion/1`) are for a console or a
+one-off task.
+
 A DEFAULT partition catches unsliced months. Every partition, DEFAULT
 included, carries the identity exclusion (the identity is enforced WITHIN
 a partition; cross-month overlaps are precluded operationally — periods
 are `[fetched_at, next observation)` and backdated landings are
 refused). A table partitioned before DEFAULT carried it gets it with
-`Retention.Migration.default_exclusion/1`.
+the SQL of `Retention.Migration.default_exclusion_sql/1`;
+`drop_default_exclusion_sql/1` is that migration's `down`.
 
 The conversion takes `LOCK TABLE … IN ACCESS EXCLUSIVE MODE` on the plain
 table before it reads a row, so a landing during the migration waits for

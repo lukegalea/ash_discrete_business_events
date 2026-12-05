@@ -91,19 +91,30 @@ platform through.
   they do not re-litigate the tag.
 - As-of questions go through `at/5` (index-backed containment), never
   by re-reading and filtering in the consumer.
+- A record's version history goes through `history/3,4,5` (the `:history`
+  read: `source`, `stream`, `external_id`, optional `region` in the
+  params map; oldest period first). Never query the table directly for
+  it: the read carries your policies and tenancy, a raw query does not.
 - Identity attributes must be globally unique across concurrent tests —
   two tests landing the same external id deadlock on the exclusion
   constraint's row locks (the ash:testing deadlock rule).
 - The raw table is RANGE-partitioned by `fetched_at`, monthly (BIZEV-12).
-  ash_postgres codegen does not model partitioning: let codegen create the
+  ash_postgres codegen cannot write the partitioning (Postgres refuses
+  the temporal primary key and the identity exclusion on a table
+  partitioned by a column neither includes): let codegen create the
   plain table from the resource, then convert it in a migration of your
-  own with `Retention.Migration.partition_by_month("<table>", months: [...])`
-  — never copy the column list by hand. The identity exclusion is enforced
-  per partition, DEFAULT included (`Retention.Migration.default_exclusion/1`
-  adds it to a table partitioned without it). The conversion locks the
-  plain table `ACCESS EXCLUSIVE` before it reads a row, so it must run
-  inside the migration's transaction: never `@disable_ddl_transaction`
-  on that migration.
+  own with the SQL of
+  `Retention.Migration.partition_by_month_sql("<table>", months: [...])`
+  — never copy the column list by hand. The identity exclusion is
+  enforced per partition, DEFAULT included
+  (`Retention.Migration.default_exclusion_sql/1` adds it to a table
+  partitioned without it; `drop_default_exclusion_sql/1` is its `down`).
+  The conversion locks the plain table `ACCESS EXCLUSIVE` before it reads
+  a row, so it must run inside the migration's transaction: never
+  `@disable_ddl_transaction` on that migration.
+- Copy that SQL into the migration's `execute/1` calls; never call the
+  package from a migration. A migration is history, and a call runs
+  whatever SQL the package version installed later returns.
 - Schedule `Retention.ensure_partitions!(repo, "<table>", months_ahead: n)`
   (an Oban cron worker in your app, daily is plenty): it keeps the current
   month and the next `n` partitioned, each with the identity exclusion,
@@ -240,26 +251,28 @@ platform through.
   changing a normalisation re-runs a mapping instead of re-versioning
   every row.
 - **Test streams against `Adapters.SalesforceBulk20.StrictTransport`**
-  (`stage/2` rows, `transport: StrictTransport`), never a transport of
-  your own: it answers the adapter's SOQL as an org would (cursor and
-  keyset conditions, `WHERE` comparisons or registered predicates,
-  `query`/`queryAll`, order, `LIMIT`, projection, quoted CSV pages, jobs
-  in progress) and refuses any other query.
+  (`stage(%{"Account" => rows}, opts)`, `transport: StrictTransport`),
+  never a transport of your own, and never your own SOQL parser or
+  Elixir copy of a window: stage rows per sObject (a query reads only
+  its `FROM` object; an unstaged one is refused as `INVALID_TYPE`). It
+  answers the adapter's SOQL as an org would: cursor and keyset
+  conditions, comparisons with `null`, dates and datetimes, `NOT`,
+  `AND`/`OR` with nested parentheses (an unparenthesised mix is refused,
+  as in SOQL), `Field = LAST_N_DAYS:n` against the staged `today: ~D[…]`
+  (refused without it), registered `conditions:` predicates for what it
+  cannot evaluate, `query`/`queryAll`, order, `LIMIT`, projection,
+  quoted CSV pages, jobs in progress. Pass `strict_fields: true` to
+  refuse a selected or filtered field no staged row has (`INVALID_FIELD`;
+  declare `fields:` for an object staged with no rows). Any other
+  condition or query shape is refused, never ignored.
 
 ## Region per record
 
-- A stream lands in its source's one `region` unless a
-  `region_resolver {Module, :function, args}` applies: `Sync` then calls
+- A source is one region (`region`) unless it declares a
+  `region_resolver {Module, :function, args}`: `Sync` then calls
   `apply(Module, :function, [raw_row | args])` for every row before its
-  batch lands. `{:ok, region}` must name the source's `region` or one of
-  its `regions`; the row lands there, tagged with that region's name.
-- Declare `region_resolver` on the source (every stream) or on a stream
-  (that stream only; it wins over the source's). `regions` are declared
-  on the source only: a stream's resolver narrows its own answers, and
-  every answer is admitted against the source's list. When one object
-  decides the region (say, an account), put the resolver on its stream
-  rather than splitting it into a second source: the source name is part
-  of every downstream identity.
+  batch lands. `{:ok, region}` must name `region` or one of the source's
+  `regions`; the row lands there, tagged with that region's name.
 - A row whose resolver returns `{:error, reason}` or anything else, or
   names a region the source does not allow, is **refused**: it lands
   nowhere (never under a default) and is reported in the summary's
@@ -268,11 +281,10 @@ platform through.
   earlier cursor. A resolver that raises fails the run before its batch
   lands.
 - The resolver is code, not data: the function lives in your
-  application. For a stream with a resolver, `Sync.run/1` refuses
-  `:region` and `:residency_tag`; for any other stream, a `:region`
-  outside the allowed regions is refused. `regions` that no resolver
-  (the source's or a stream's) can use are a compile error. Without a
-  resolver nothing changes: every row lands in `region`.
+  application. With a resolver, `Sync.run/1` refuses `:region` and
+  `:residency_tag`; without one, a `:region` other than the source's
+  allowed regions is refused. `regions` without a resolver is a compile
+  error. Without a resolver nothing changes: every row lands in `region`.
 
 ## Working with projections (BIZEV-8)
 
