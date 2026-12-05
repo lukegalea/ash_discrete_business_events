@@ -57,7 +57,7 @@ defmodule AshDiscreteBusinessEvents.Retention.Migration do
   hand-written migration) does not need `partition_by_month_sql/2`; it
   needs only `default_exclusion_sql/1`, which adds the DEFAULT
   partition's identity exclusion if it is missing (see "The identity
-  exclusion" below), with `drop_default_exclusion_sql/1` as its `down`.
+  exclusion" below).
 
   ## Copy the SQL into the migration
 
@@ -67,10 +67,16 @@ defmodule AshDiscreteBusinessEvents.Retention.Migration do
   that later time returns: a fix, a renamed constraint or a new step
   changes what the old migration does, and a removed function stops it
   compiling. So copy the statements the `*_sql` functions return into
-  the migration, and leave the package out of it. The `execute/1`
-  wrappers (`partition_by_month/2`, `default_exclusion/1`,
-  `drop_default_exclusion/1`) run the same statements, for a console, a
-  script or a one-off task, or a migration you are only trying out.
+  the migration, and leave the package out of it.
+
+  The `execute/1` wrappers (`partition_by_month/2`,
+  `default_exclusion/1`) call `Ecto.Migration.execute/1`, which only
+  works while a migration runner is running a migration's `up`/`down`/
+  `change`: they are for a migration you are only trying out, not for a
+  console or a script. From a console, run the `*_sql` statements
+  through the repo (`Enum.each(sql, &MyApp.Repo.query!/1)`), inside a
+  `Repo.transaction/1` when `partition_by_month_sql/2` is among them
+  (its `LOCK TABLE` needs a transaction).
 
   ## Why codegen does not write the partitioning
 
@@ -178,13 +184,13 @@ defmodule AshDiscreteBusinessEvents.Retention.Migration do
 
   ## Pure SQL
 
-  `partition_by_month_sql/2`, `default_exclusion_sql/1` and
-  `drop_default_exclusion_sql/1` return the statements as lists of
-  strings, to copy into a migration (see "Copy the SQL into the
-  migration"), inspect, or run through a repo's `query!/1` (a test, a
-  console, a non-Ecto migration tool); `partition_by_month/2`,
-  `default_exclusion/1` and `drop_default_exclusion/1` are the
-  `Ecto.Migration.execute/1` wrappers.
+  `partition_by_month_sql/2` and `default_exclusion_sql/1` return the
+  statements as lists of strings, to copy into a migration (see "Copy
+  the SQL into the migration"), inspect, or run through a repo's
+  `query!/1` (a test, a console, a non-Ecto migration tool);
+  `partition_by_month/2` and `default_exclusion/1` are the
+  `Ecto.Migration.execute/1` wrappers, usable only inside a running
+  migration.
   """
 
   alias AshDiscreteBusinessEvents.Retention
@@ -206,18 +212,6 @@ defmodule AshDiscreteBusinessEvents.Retention.Migration do
   @spec default_exclusion(String.t()) :: :ok
   def default_exclusion(table) do
     table |> default_exclusion_sql() |> Enum.each(&Ecto.Migration.execute/1)
-  end
-
-  @doc """
-  Drops the DEFAULT partition's identity exclusion that
-  `default_exclusion/1` adds, from inside an Ecto migration: the `down`
-  of a migration whose `up` added it. Idempotent. Copy
-  `drop_default_exclusion_sql/1` into the migration rather than calling
-  this from one that is already history (see the moduledoc).
-  """
-  @spec drop_default_exclusion(String.t()) :: :ok
-  def drop_default_exclusion(table) do
-    table |> drop_default_exclusion_sql() |> Enum.each(&Ecto.Migration.execute/1)
   end
 
   @doc """
@@ -278,40 +272,6 @@ defmodule AshDiscreteBusinessEvents.Retention.Migration do
   """
   @spec default_exclusion_sql(String.t()) :: [String.t()]
   def default_exclusion_sql(table) do
-    on_default_partition(table, """
-      IF NOT EXISTS (
-        SELECT 1 FROM pg_constraint WHERE conrelid = default_oid AND conname = excl_name
-      ) THEN
-        EXECUTE format(
-          'ALTER TABLE %s ADD CONSTRAINT %I #{Retention.identity_exclusion()}',
-          default_oid::regclass,
-          excl_name
-        );
-      END IF;
-    """)
-  end
-
-  @doc """
-  The statements `drop_default_exclusion/1` executes: one guarded `DO`
-  block that finds the DEFAULT partition of `table` as
-  `default_exclusion_sql/1` does and drops its identity exclusion if it
-  is there. Raises when the table is missing or has no DEFAULT
-  partition; raises `ArgumentError` for an invalid table name.
-  """
-  @spec drop_default_exclusion_sql(String.t()) :: [String.t()]
-  def drop_default_exclusion_sql(table) do
-    on_default_partition(table, """
-      EXECUTE format(
-        'ALTER TABLE %s DROP CONSTRAINT IF EXISTS %I',
-        default_oid::regclass,
-        excl_name
-      );
-    """)
-  end
-
-  # One `DO` block: resolve `table`'s DEFAULT partition (`default_oid`)
-  # and its identity exclusion's name (`excl_name`), then run `action`.
-  defp on_default_partition(table, action) do
     parts = Retention.table_parts!(table)
     parent = literal(Retention.qualify(parts, parts.name))
 
@@ -339,7 +299,16 @@ defmodule AshDiscreteBusinessEvents.Retention.Migration do
           RAISE EXCEPTION 'constraint name % exceeds the 63-byte identifier limit', excl_name;
         END IF;
 
-      #{action}END
+        IF NOT EXISTS (
+          SELECT 1 FROM pg_constraint WHERE conrelid = default_oid AND conname = excl_name
+        ) THEN
+          EXECUTE format(
+            'ALTER TABLE %s ADD CONSTRAINT %I #{Retention.identity_exclusion()}',
+            default_oid::regclass,
+            excl_name
+          );
+        END IF;
+      END
       $do$
       """
     ]

@@ -13,11 +13,14 @@ defmodule AshDiscreteBusinessEvents.Test.Repo.Migrations.SourceRecordsDefaultExc
   their month was still unsliced. This adds it.
 
   The SQL is copied from
-  `AshDiscreteBusinessEvents.Retention.Migration.default_exclusion_sql/1`
-  (`up`) and `drop_default_exclusion_sql/1` (`down`), not called: a
-  migration is history and must not change when the package does (the
-  pattern the Retention.Migration moduledoc asks hosts to follow). Both
-  check the catalog first, so running either twice is a no-op.
+  `AshDiscreteBusinessEvents.Retention.Migration.default_exclusion_sql/1`,
+  not called: a migration is history and must not change when the
+  package does (the pattern the Retention.Migration moduledoc asks hosts
+  to follow). It checks the catalog first, so running it twice (or on a
+  table that has it) is a no-op.
+
+  Irreversible on purpose: the exclusion is the intended state, and
+  re-opening the hole has no use.
   """
 
   use Ecto.Migration
@@ -61,36 +64,6 @@ defmodule AshDiscreteBusinessEvents.Test.Repo.Migrations.SourceRecordsDefaultExc
   end
 
   def down do
-    execute(~S"""
-    DO $do$
-    DECLARE
-      parent oid := to_regclass('"source_records"');
-      default_oid oid;
-      excl_name text;
-    BEGIN
-      IF parent IS NULL THEN
-        RAISE EXCEPTION 'table % does not exist', '"source_records"';
-      END IF;
-
-      SELECT partdefid INTO default_oid FROM pg_partitioned_table WHERE partrelid = parent;
-
-      IF default_oid IS NULL OR default_oid = 0 THEN
-        RAISE EXCEPTION 'table % has no DEFAULT partition', '"source_records"';
-      END IF;
-
-      SELECT relname || '_identity_excl' INTO excl_name FROM pg_class WHERE oid = default_oid;
-
-      IF octet_length(excl_name) > 63 THEN
-        RAISE EXCEPTION 'constraint name % exceeds the 63-byte identifier limit', excl_name;
-      END IF;
-
-      EXECUTE format(
-        'ALTER TABLE %s DROP CONSTRAINT IF EXISTS %I',
-        default_oid::regclass,
-        excl_name
-      );
-    END
-    $do$
-    """)
+    :ok
   end
 end
