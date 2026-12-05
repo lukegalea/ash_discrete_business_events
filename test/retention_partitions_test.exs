@@ -226,6 +226,7 @@ defmodule AshDiscreteBusinessEvents.RetentionPartitionsTest do
 
         assert_raise ArgumentError, ~r/table/, fn -> Migration.partition_by_month_sql(bad, []) end
         assert_raise ArgumentError, ~r/table/, fn -> Migration.default_exclusion_sql(bad) end
+        assert_raise ArgumentError, ~r/table/, fn -> Migration.drop_default_exclusion_sql(bad) end
       end
     end
 
@@ -423,6 +424,30 @@ defmodule AshDiscreteBusinessEvents.RetentionPartitionsTest do
 
       assert constraint_def("source_records_default_identity_excl") ==
                constraint_def("source_records_2026_10_identity_excl")
+    end
+
+    test "drop_default_exclusion_sql/1 undoes it, and both are idempotent" do
+      run_sql(Migration.drop_default_exclusion_sql("source_records"))
+      assert constraint_def("source_records_default_identity_excl") == nil
+      # the month partitions' exclusions are not touched
+      assert constraint_def("source_records_2026_10_identity_excl") != nil
+
+      # a second down finds nothing to drop and does not fail
+      run_sql(Migration.drop_default_exclusion_sql("source_records"))
+
+      # the up puts back exactly what was there
+      run_sql(Migration.default_exclusion_sql("source_records"))
+
+      assert constraint_def("source_records_default_identity_excl") ==
+               constraint_def("source_records_2026_10_identity_excl")
+    end
+
+    test "drop_default_exclusion_sql/1 refuses a table without a DEFAULT partition" do
+      Repo.query!("CREATE TABLE plain_no_default (id int, fetched_at timestamptz)")
+
+      assert_raise Postgrex.Error, ~r/has no DEFAULT partition/, fn ->
+        run_sql(Migration.drop_default_exclusion_sql("plain_no_default"))
+      end
     end
   end
 
