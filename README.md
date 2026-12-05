@@ -239,11 +239,17 @@ The macro emits the temporal raw layer (design §1.3):
   as_of)` answers *what did the source say at T* as an index-backed
   containment read, not a replay.
 - **History reads**: `SourceRecord.history(source, stream, external_id)`
-  returns every landed version of a record, oldest period first, the
-  current one last; `%{region: region}` as the fourth argument narrows to
-  one region's record. It is an Ash read (`:history`), so the host's
-  policies and tenancy narrow it as they narrow every other read: read
-  history through it, not by querying the table.
+  returns every landed version of a record, sorted by `region`, then
+  period (oldest first), then `id`: each region's versions form one
+  timeline, the current one last, and two regions' versions never
+  interleave. `%{region: region}` as the fourth argument narrows to one
+  region's record. It is an Ash read (`:history`), so the host's policies
+  and tenancy narrow it as they narrow every other read: read history
+  through it, not by querying the table. Only the root query reads every
+  period; policy subqueries and relationships loaded on the results
+  answer at now, so a membership revoked in the past grants nothing. It
+  takes keyset pagination (`page: [limit: n]`), and refuses an explicit
+  `as_of` (`SourceRecord.HistoryAsOf`) rather than dropping it.
 
 ```elixir
 {:ok, landed} =
@@ -764,28 +770,11 @@ StrictTransport.stage(
 )
 ```
 
-- **Rows per object.** A query is answered from the rows staged under its
-  `FROM` object; an object nothing is staged under is refused as
-  Salesforce refuses an unknown sObject on job create
-  (`{:error, {:job_create_failed, 400, [%{"errorCode" => "INVALID_TYPE", …}]}}`).
-- **`WHERE`.** The cursor and keyset conditions, comparisons (`=`, `!=`,
-  `<`, `<=`, `>`, `>=`) against strings, numbers, dates, datetimes,
-  `true`/`false` and `null`, `Field = LAST_N_DAYS:n` evaluated against
-  the staged `today:` (UTC; refused when none is staged, the clock is
-  never read), `NOT`, `AND`/`OR` and nested parentheses. As in SOQL, `AND`
-  and `OR` at one level need parentheses: an unparenthesised mix is
-  refused as malformed. Predicates registered with `conditions:` answer
-  the conditions the transport cannot evaluate (`LIKE`, `IN`, …); any
-  other condition is refused, never ignored.
-- **`strict_fields: true`.** A selected or filtered field that none of
-  the object's staged rows has (or that `fields:` does not declare) is
-  refused as `INVALID_FIELD` (`No such column 'Foo' on entity
-  'Account'`). An object staged with no rows must declare its `fields:`.
-  Without it, a missing field is empty.
-- `query` versus `queryAll` (`IsDeleted`/`IsArchived` rows), `ORDER BY`,
-  `LIMIT`, field projection, quoted CSV in result pages (`page_size:`)
-  and jobs that stay in progress (`polls_before_complete:`). It refuses
-  a query of any other shape.
+The full list of what it evaluates and refuses (rows per object, the
+`WHERE` grammar and its literals, field types, `LAST_N_DAYS` and the
+`time_zone:` it counts in, `strict_fields`, `query` versus `queryAll`,
+paging and job state) lives in one place, the
+[`StrictTransport` moduledoc](https://github.com/lukegalea/ash_discrete_business_events/blob/HEAD/lib/ash_discrete_business_events/adapters/salesforce_bulk20/strict_transport.ex).
 
 ### The fixture corpus (§8's honest demo input)
 
@@ -961,16 +950,18 @@ migration is history and must run the same way on a database created
 later, while a call runs whatever SQL the package version installed then
 returns (a fix or a rename changes the old migration; a removed function
 stops it compiling). The `execute/1` wrappers (`partition_by_month/2`,
-`default_exclusion/1`, `drop_default_exclusion/1`) are for a console or a
-one-off task.
+`default_exclusion/1`) call `Ecto.Migration.execute/1`, which works only
+inside a migration the migration runner is running; from a console, run
+the `*_sql` statements through the repo (`Repo.query!/1`, inside a
+transaction for `partition_by_month_sql/2`).
 
 A DEFAULT partition catches unsliced months. Every partition, DEFAULT
 included, carries the identity exclusion (the identity is enforced WITHIN
 a partition; cross-month overlaps are precluded operationally — periods
 are `[fetched_at, next observation)` and backdated landings are
 refused). A table partitioned before DEFAULT carried it gets it with
-the SQL of `Retention.Migration.default_exclusion_sql/1`;
-`drop_default_exclusion_sql/1` is that migration's `down`.
+the SQL of `Retention.Migration.default_exclusion_sql/1`, in a
+migration whose `down` leaves it in place.
 
 The conversion takes `LOCK TABLE … IN ACCESS EXCLUSIVE MODE` on the plain
 table before it reads a row, so a landing during the migration waits for

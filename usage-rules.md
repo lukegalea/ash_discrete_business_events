@@ -93,8 +93,12 @@ platform through.
   by re-reading and filtering in the consumer.
 - A record's version history goes through `history/3,4,5` (the `:history`
   read: `source`, `stream`, `external_id`, optional `region` in the
-  params map; oldest period first). Never query the table directly for
+  params map; sorted by region, then period oldest first, then id;
+  keyset pagination with `page:`). Never query the table directly for
   it: the read carries your policies and tenancy, a raw query does not.
+  Policy subqueries and loaded relationships answer at now. Never pass
+  it an `as_of`: it is refused (`SourceRecord.HistoryAsOf`); read one
+  instant with `at/5`.
 - Identity attributes must be globally unique across concurrent tests —
   two tests landing the same external id deadlock on the exclusion
   constraint's row locks (the ash:testing deadlock rule).
@@ -108,13 +112,16 @@ platform through.
   — never copy the column list by hand. The identity exclusion is
   enforced per partition, DEFAULT included
   (`Retention.Migration.default_exclusion_sql/1` adds it to a table
-  partitioned without it; `drop_default_exclusion_sql/1` is its `down`).
+  partitioned without it; that migration's `down` leaves it in place).
   The conversion locks the plain table `ACCESS EXCLUSIVE` before it reads
   a row, so it must run inside the migration's transaction: never
   `@disable_ddl_transaction` on that migration.
 - Copy that SQL into the migration's `execute/1` calls; never call the
   package from a migration. A migration is history, and a call runs
-  whatever SQL the package version installed later returns.
+  whatever SQL the package version installed later returns. The
+  `execute/1` wrappers (`partition_by_month/2`, `default_exclusion/1`)
+  work only inside a running migration; from a console, run the `*_sql`
+  statements through `Repo.query!/1`.
 - Schedule `Retention.ensure_partitions!(repo, "<table>", months_ahead: n)`
   (an Oban cron worker in your app, daily is plenty): it keeps the current
   month and the next `n` partitioned, each with the identity exclusion,
@@ -253,18 +260,11 @@ platform through.
 - **Test streams against `Adapters.SalesforceBulk20.StrictTransport`**
   (`stage(%{"Account" => rows}, opts)`, `transport: StrictTransport`),
   never a transport of your own, and never your own SOQL parser or
-  Elixir copy of a window: stage rows per sObject (a query reads only
-  its `FROM` object; an unstaged one is refused as `INVALID_TYPE`). It
-  answers the adapter's SOQL as an org would: cursor and keyset
-  conditions, comparisons with `null`, dates and datetimes, `NOT`,
-  `AND`/`OR` with nested parentheses (an unparenthesised mix is refused,
-  as in SOQL), `Field = LAST_N_DAYS:n` against the staged `today: ~D[…]`
-  (refused without it), registered `conditions:` predicates for what it
-  cannot evaluate, `query`/`queryAll`, order, `LIMIT`, projection,
-  quoted CSV pages, jobs in progress. Pass `strict_fields: true` to
-  refuse a selected or filtered field no staged row has (`INVALID_FIELD`;
-  declare `fields:` for an object staged with no rows). Any other
-  condition or query shape is refused, never ignored.
+  Elixir copy of a window. It answers the adapter's SOQL as an org
+  would and refuses what an org refuses; what it evaluates, the options
+  (`today:`, `time_zone:`, `field_types:`, `strict_fields:`,
+  `conditions:`, …) and every refusal are listed once, in [its
+  moduledoc](https://github.com/lukegalea/ash_discrete_business_events/blob/HEAD/lib/ash_discrete_business_events/adapters/salesforce_bulk20/strict_transport.ex).
 
 ## Region per record
 

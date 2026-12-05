@@ -91,23 +91,16 @@ listed under **Changed** with what a dependent has to do.
   streams with, so a host needs neither its own SOQL parser nor an Elixir
   twin of each stream's window. `stage/2` takes rows per object
   (`%{"Account" => rows, "Contact" => rows}`); each query is answered
-  from the rows under its `FROM`, and an object with nothing staged is
-  refused as Salesforce refuses an unknown sObject (`{:error,
-  {:job_create_failed, 400, [%{"errorCode" => "INVALID_TYPE", …}]}}`).
-  `strict_fields: true` (with `fields:` for an object staged with no
-  rows) refuses a selected, filtered or ordered field the staged rows do
-  not have, in Salesforce's shape (`"INVALID_FIELD"`, `No such column
-  …`). It honours the cursor and keyset conditions; `WHERE` comparisons
-  (`=`, `!=`, `<`, `<=`, `>`, `>=` against strings, numbers, dates,
-  datetimes, booleans and `null`), `NOT`, and `AND`/`OR` with nested
-  parentheses (mixing them at one level is refused, as in SOQL);
-  `Field = LAST_N_DAYS:n` against the staged `today:` date (refused
-  without one: the clock is never read); registered predicates
-  (`conditions:`); `query` versus `queryAll`, order, `LIMIT`, field
-  projection, result pages (`page_size:`) and jobs in progress
-  (`polls_before_complete:`). Any other condition is refused, never
-  ignored. A host that staged a list from the main branch wraps it in a
-  map under the object its stream selects `FROM`.
+  from the rows under its `FROM`. It evaluates the `WHERE` the adapter
+  writes (comparisons, `null`, `LAST_N_DAYS` in a staged `time_zone:`,
+  `NOT`, `AND`/`OR` with nested parentheses) and refuses what Salesforce
+  refuses: an unknown sObject or field (`strict_fields: true`), a literal
+  of the wrong type for its field (declared with `field_types:` or read
+  off the rows), a datetime offset other than `Z` or `±hh:mm`, an escape
+  SOQL does not define, and any condition it cannot evaluate. Strings
+  compare case-insensitively, as in SOQL. The moduledoc lists every rule.
+  A host that staged a list from the main branch wraps it in a map under
+  the object its stream selects `FROM`.
 - `Adapters.Sync.run/1` takes `adapter_opts:`, handed to the adapter on
   every batch (Bulk 2.0: `:max_polls`, `:poll_backoff`, `:sleep`).
 - Partition maintenance: `Retention.ensure_partitions!(repo, table,
@@ -116,32 +109,31 @@ listed under **Changed** with what a dependent has to do.
   worker), `Retention.ensure_partition!/3`, and
   `Retention.Migration.partition_by_month_sql/2`, the SQL that converts
   the codegen-created SourceRecord table into the monthly-partitioned one
-  without a hand-copied column list (copy it into a migration; see
-  below). The DEFAULT partition now carries the identity exclusion every
+  without a hand-copied column list, to copy into a migration. The DEFAULT partition now carries the identity exclusion every
   month partition carries (`Retention.Migration.default_exclusion_sql/1`
   adds it to an existing table). The conversion locks the plain table
   `ACCESS EXCLUSIVE` before it reads a row, so no landing during the
   migration is lost (keep the migration in its DDL transaction).
   `ensure_partitions!/3` and `ensure_partition!/2,3` take a
   transaction-level advisory lock keyed on the table, so cron runs on
-  several nodes serialize.
-- `Retention.Migration.drop_default_exclusion/1` and
-  `drop_default_exclusion_sql/1`: the `down` of a migration that added
-  the DEFAULT partition's identity exclusion; idempotent. The
-  `Retention.Migration` docs now say to copy the `*_sql` statements into
-  a migration rather than call the package from it: a migration is
-  history, and a call would run whatever a later package version
-  returns. They also say why `mix ash.codegen` cannot write the
-  partitioning: Postgres refuses the temporal primary key and the
+  several nodes serialize. The `Retention.Migration` docs say to copy
+  the `*_sql` statements into a migration rather than call the package
+  from it (a migration is history, and a call would run whatever a later
+  package version returns), and why `mix ash.codegen` cannot write the
+  partitioning (Postgres refuses the temporal primary key and the
   identity exclusion on a table partitioned by `fetched_at`, which
-  neither includes, and cannot partition a table in place.
+  neither includes, and cannot partition a table in place).
 - **A history read.** `SourceRecord.history(source, stream,
   external_id)` (the `:history` read action, with a code interface)
-  returns every landed version of a record, oldest period first;
-  `%{region: region}` narrows it to one region's record. It runs through
-  the Ash read pipeline, so the host's policies and tenancy narrow it as
-  they narrow `:read`, `:by_identity` and `:at`. Use it instead of
-  querying the table.
+  returns every landed version of a record, sorted by `region`, then
+  period (oldest first), then `id`, so each region's versions form one
+  timeline; `%{region: region}` narrows it to one region's record. It
+  runs through the Ash read pipeline, so the host's policies and tenancy
+  narrow it as they narrow `:read`, `:by_identity` and `:at`; only the
+  root query reads every period, while policy subqueries and loaded
+  relationships answer at now. It takes keyset pagination (`page:`), and
+  an explicit `as_of` is refused (`SourceRecord.HistoryAsOf`). Use it
+  instead of querying the table.
 
 ### Changed — what dependents must know
 
@@ -188,13 +180,3 @@ listed under **Changed** with what a dependent has to do.
   `lookback_seconds 0` on a stream for the previous behaviour.
 - `Fixtures.StrictBulk20` (test support, not shipped) is replaced by
   `Adapters.SalesforceBulk20.StrictTransport`.
-
-### Removed
-
-- **The per-stream `region_resolver`**, added earlier in this unreleased
-  cycle, is gone before any release: it was never in a tagged version. A
-  resolver is declared on the source, as before, and decides every
-  stream's records; `regions` without one fail compilation.
-  `Dsl.Source.region_resolver/2` is removed with it. A host that tried
-  the stream option from the main branch moves the resolver to its
-  source (or a source of its own).
