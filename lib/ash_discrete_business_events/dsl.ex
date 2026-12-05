@@ -93,14 +93,6 @@ defmodule AshDiscreteBusinessEvents.Dsl do
         select "SELECT Id, Name, IsDeleted, MasterRecordId, SystemModstamp FROM Account"
         merges true
       end
-      """,
-      """
-      # one stream of the source decides each record's region (among the source's `region`
-      # and `regions`); the others land in `region`
-      stream :account do
-        select "SELECT Id, Name, BillingCountry, SystemModstamp FROM Account"
-        region_resolver {MyApp.Residency, :region_of, []}
-      end
       """
     ],
     target: AshDiscreteBusinessEvents.Dsl.Source.Stream,
@@ -174,16 +166,6 @@ defmodule AshDiscreteBusinessEvents.Dsl do
             "before it lands. Default `false`: nothing is checked, and a merge is marked only " <>
             "when the row carries the field."
       ],
-      region_resolver: [
-        type: :mfa,
-        doc:
-          "This stream's region resolver, winning over the source's (same contract as the " <>
-            "source's `region_resolver`). Lets one stream decide each record's region while " <>
-            "the source's other streams land in `region`, without splitting the stream into a " <>
-            "second source (the source name is part of every downstream identity). It narrows " <>
-            "its own answers; admission checks each against the source's `region` and " <>
-            "`regions`."
-      ],
       lookback_seconds: [
         type: :non_neg_integer,
         default: 300,
@@ -210,14 +192,11 @@ defmodule AshDiscreteBusinessEvents.Dsl do
     targets, hash chains, commit-order sequences and feed cursors are all
     per-region, so a source without a region has no honest place to land.
 
-    A source is one region unless a `region_resolver` applies: then each
-    record's region comes from the resolver, called with the raw row, and
-    must be `region` or one of `regions`. A row the resolver refuses, or
-    resolves to a region the source does not allow, is refused and
-    reported, never landed under a default. `region_resolver` is declared
-    on the source (every stream) or on a stream (that stream only; it
-    wins over the source's). `regions` are the source's alone: every
-    resolver's answer is checked against them.
+    A source is one region unless it declares a `region_resolver`: then
+    each record's region comes from the resolver, called with the raw row,
+    and must be `region` or one of `regions`. A row the resolver refuses,
+    or resolves to a region the source does not allow, is refused and
+    reported, never landed under a default.
     """,
     examples: [
       """
@@ -245,25 +224,6 @@ defmodule AshDiscreteBusinessEvents.Dsl do
 
         stream :account do
           select "SELECT Id, Name, BillingCountry, SystemModstamp FROM Account"
-        end
-      end
-      """,
-      """
-      # one source, one stream resolved per record; the other streams land in :us
-      source :salesforce do
-        adapter AshDiscreteBusinessEvents.Adapters.SalesforceBulk20
-        auth :nango, provider: "salesforce"
-        cursor :system_modstamp
-        region :us
-        regions [:ca]
-
-        stream :account do
-          select "SELECT Id, Name, BillingCountry, SystemModstamp FROM Account"
-          region_resolver {MyApp.Residency, :region_of, []}
-        end
-
-        stream :opportunity do
-          select "SELECT Id, Name, AccountId, SystemModstamp FROM Opportunity"
         end
       end
       """
@@ -301,15 +261,14 @@ defmodule AshDiscreteBusinessEvents.Dsl do
           "The region this source admits into — the admission target and the feed " <>
             "partition. CA and US never merge silently (§6): per-region chains, " <>
             "locks, sequences and cursors all key off this. Without a `region_resolver` " <>
-            "(the source's or the stream's) every record of the stream lands here."
+            "every record of the source lands here."
       ],
       regions: [
         type: {:list, :atom},
         default: [],
         doc:
-          "Further regions a `region_resolver` (the source's or a stream's) may admit a " <>
-            "record into, besides `region`. Declaring them when no resolver can use them " <>
-            "(none on the source, nor on any stream) is a compile error."
+          "Further regions a `region_resolver` may admit a record into, besides `region`. " <>
+            "Declaring them without a resolver is a compile error."
       ],
       region_resolver: [
         type: :mfa,
@@ -320,8 +279,7 @@ defmodule AshDiscreteBusinessEvents.Dsl do
             "`region` or one of `regions`, or `{:error, reason}`. A row it refuses, or " <>
             "resolves to a region the source does not allow, is refused and reported in the " <>
             "sync summary's `refused`, never landed under a default. Code, not data: the " <>
-            "function lives in the host. A stream's own `region_resolver` wins over this " <>
-            "one. Without either, every record lands in `region`."
+            "function lives in the host. Without it, every record lands in `region`."
       ],
       rate_budget: [
         type: :keyword_list,

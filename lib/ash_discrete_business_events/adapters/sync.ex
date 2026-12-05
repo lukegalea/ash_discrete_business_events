@@ -36,10 +36,9 @@ defmodule AshDiscreteBusinessEvents.Adapters.Sync do
       instant for determinism).
     * `:region`, `:residency_tag` — the admission target (default the
       source's region; tag defaults to the region's name). `:region`
-      must be one of the stream's allowed regions
-      (`Dsl.Source.allowed_regions/1`). A stream with a
-      `region_resolver` (its own or its source's) takes neither: each
-      record's region is its own.
+      must be one of the source's allowed regions
+      (`Dsl.Source.allowed_regions/1`). A source with a
+      `region_resolver` takes neither: each record's region is its own.
     * `:lineage_job` — a `Lineage.job/2` descriptor; `nil` (tests) skips
       lineage emission.
     * `:sync_run` — the caller's reference for this run (its sync-run
@@ -78,15 +77,14 @@ defmodule AshDiscreteBusinessEvents.Adapters.Sync do
 
   ## Region per record
 
-  A stream with a `region_resolver` (`{module, function, args}`: the
-  stream's own, or else its source's) has each record's region resolved
-  before any of its batch lands:
+  A source with a `region_resolver` (`{module, function, args}`) has
+  each record's region resolved before any of its batch lands:
   `apply(module, function, [raw_row | args])` returns `{:ok, region}`,
   admitted when the region is the source's `region` or one of its
-  `regions` (whichever resolver answered), landing with that region and
-  its name as the residency tag; or `{:error, reason}`. A row whose
-  resolver errors, returns anything else, or names a region the source
-  does not allow is REFUSED: it does not land, under its region or any
+  `regions`, landing with that region and its name as the residency
+  tag; or `{:error, reason}`. A row whose resolver errors, returns
+  anything else, or names a region the source does not allow is
+  REFUSED: it does not land, under its region or any
   default, and the summary reports it. The cursor still moves past it —
   a refused row is the host's to act on (fix the data or the resolver,
   then resync from an earlier cursor), not a stall for every later row.
@@ -202,9 +200,8 @@ defmodule AshDiscreteBusinessEvents.Adapters.Sync do
   defp sync_loop(adapter, source, stream, source_record, conn, opts) do
     cursor = Keyword.get(opts, :cursor)
     max_batches = Keyword.get(opts, :max_batches, @default_max_batches)
-    resolver = Source.region_resolver(source, stream)
     allowed_regions = Source.allowed_regions(source)
-    check_run_wide_region!(stream, resolver, allowed_regions, opts)
+    check_run_wide_region!(source, allowed_regions, opts)
     sync_run = sync_run!(opts)
     region = Keyword.get(opts, :region, source.region)
     residency_tag = Keyword.get(opts, :residency_tag, to_string(region))
@@ -218,7 +215,7 @@ defmodule AshDiscreteBusinessEvents.Adapters.Sync do
       conn: conn,
       region: region,
       residency_tag: residency_tag,
-      resolver: resolver,
+      resolver: source.region_resolver,
       marks_deletions?:
         Code.ensure_loaded?(adapter) and function_exported?(adapter, :deleted?, 2),
       marks_merges?:
@@ -304,19 +301,19 @@ defmodule AshDiscreteBusinessEvents.Adapters.Sync do
   end
 
   # A run-wide region would contradict the per-record one, and must be a
-  # region the stream may land in.
-  defp check_run_wide_region!(stream, resolver, allowed_regions, opts) do
+  # region the source may land in.
+  defp check_run_wide_region!(source, allowed_regions, opts) do
     cond do
-      resolver != nil and
+      source.region_resolver != nil and
           (Keyword.has_key?(opts, :region) or Keyword.has_key?(opts, :residency_tag)) ->
         raise ArgumentError,
-              "stream #{inspect(stream.name)} resolves each record's region (region_resolver); " <>
+              "source #{inspect(source.name)} resolves each record's region (region_resolver); " <>
                 "`:region` and `:residency_tag` cannot set one for the whole run"
 
       Keyword.has_key?(opts, :region) and opts[:region] not in allowed_regions ->
         raise ArgumentError,
-              "`:region` #{inspect(opts[:region])} is not one of stream " <>
-                "#{inspect(stream.name)}'s allowed regions #{inspect(allowed_regions)}"
+              "`:region` #{inspect(opts[:region])} is not one of source " <>
+                "#{inspect(source.name)}'s allowed regions #{inspect(allowed_regions)}"
 
       true ->
         :ok

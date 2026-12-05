@@ -10,10 +10,6 @@ defmodule AshDiscreteBusinessEvents.Dsl.Source.Stream do
   `(source, stream, external_id, region)` (design §1.3): two streams
   landing the same external id are two records, structurally.
 
-  `region_resolver` is `nil` unless the stream declares one; then it
-  wins over the source's (see
-  `AshDiscreteBusinessEvents.Dsl.Source.region_resolver/2`). The regions
-  a record may be admitted into are always the source's.
   `merges true` implies `query_all`.
   """
 
@@ -24,7 +20,6 @@ defmodule AshDiscreteBusinessEvents.Dsl.Source.Stream do
             query_all: false,
             merges: false,
             lookback_seconds: 300,
-            region_resolver: nil,
             __spark_metadata__: nil
 
   @type t :: %__MODULE__{
@@ -34,7 +29,6 @@ defmodule AshDiscreteBusinessEvents.Dsl.Source.Stream do
           initial_window: String.t() | nil,
           query_all: boolean(),
           merges: boolean(),
-          lookback_seconds: non_neg_integer(),
-          region_resolver: {module(), atom(), [term()]} | nil
+          lookback_seconds: non_neg_integer()
         }
 end

@@ -12,18 +12,38 @@ defmodule AshDiscreteBusinessEvents.Retention.Migration do
   ## Usage
 
   Run the codegen migration first (`mix ash.codegen`, then the generated
-  migration creates the plain table from the resource), then, in a
-  migration of your own:
+  migration creates the plain table from the resource), then write a
+  migration of your own whose statements are the SQL this module
+  returns, copied in (see "Copy the SQL into the migration" below). Print
+  it once, from `iex -S mix` in the host:
+
+      "source_records"
+      |> AshDiscreteBusinessEvents.Retention.Migration.partition_by_month_sql(
+        months: ["2026-10", "2026-11", "2026-12"]
+      )
+      |> Enum.each(&IO.puts(&1 <> "\\n"))
+
+  and paste each statement into an `execute/1`:
 
       defmodule MyApp.Repo.Migrations.PartitionSourceRecords do
         use Ecto.Migration
 
-        alias AshDiscreteBusinessEvents.Retention.Migration, as: PartitionMigration
-
+        # SQL copied from Retention.Migration.partition_by_month_sql/2;
+        # do not regenerate it.
         def up do
-          PartitionMigration.partition_by_month("source_records",
-            months: ["2026-10", "2026-11", "2026-12"]
-          )
+          execute(~S\"""
+          DO $do$
+          BEGIN
+            IF to_regclass('"source_records"') IS NULL THEN
+          …
+          $do$
+          \""")
+
+          execute(~S\"""
+          LOCK TABLE "source_records" IN ACCESS EXCLUSIVE MODE
+          \""")
+
+          # … every statement it printed, in order
         end
 
         # Irreversible by design — see "down" below.
@@ -34,9 +54,41 @@ defmodule AshDiscreteBusinessEvents.Retention.Migration do
   so the months keep being sliced ahead of the data.
 
   A database that is ALREADY partitioned (a host that copied the old
-  hand-written migration) does not need `partition_by_month/2`; it needs
-  only `default_exclusion/1`, which adds the DEFAULT partition's identity
-  exclusion if it is missing (see "The identity exclusion" below).
+  hand-written migration) does not need `partition_by_month_sql/2`; it
+  needs only `default_exclusion_sql/1`, which adds the DEFAULT
+  partition's identity exclusion if it is missing (see "The identity
+  exclusion" below).
+
+  ## Copy the SQL into the migration
+
+  A migration is history: it has to do the same thing on a database
+  created years from now as it did the day it ran. A migration that
+  CALLS this module runs whatever SQL the package version installed at
+  that later time returns: a fix, a renamed constraint or a new step
+  changes what the old migration does, and a removed function stops it
+  compiling. So copy the statements the `*_sql` functions return into
+  the migration, and leave the package out of it.
+
+  The `execute/1` wrappers (`partition_by_month/2`,
+  `default_exclusion/1`) call `Ecto.Migration.execute/1`, which only
+  works while a migration runner is running a migration's `up`/`down`/
+  `change`: they are for a migration you are only trying out, not for a
+  console or a script. From a console, run the `*_sql` statements
+  through the repo (`Enum.each(sql, &MyApp.Repo.query!/1)`), inside a
+  `Repo.transaction/1` when `partition_by_month_sql/2` is among them
+  (its `LOCK TABLE` needs a transaction).
+
+  ## Why codegen does not write the partitioning
+
+  `mix ash.codegen` creates the table and its keys from the resource,
+  and Postgres refuses both keys on a table partitioned by `fetched_at`:
+  the temporal primary key `(id, valid_at WITHOUT OVERLAPS)` and the
+  identity exclusion must include every partition column, compared with
+  equality, and `fetched_at` is neither. Making it part of the resource's
+  primary key would change every read by primary key, and comparing it
+  with equality in the identity would let one record hold overlapping
+  periods. Postgres cannot partition an existing table in place either,
+  so the conversion copies the rows into a partitioned twin (below).
 
   ## What `partition_by_month/2` does
 
@@ -133,10 +185,12 @@ defmodule AshDiscreteBusinessEvents.Retention.Migration do
   ## Pure SQL
 
   `partition_by_month_sql/2` and `default_exclusion_sql/1` return the
-  statements as lists of strings, so they can be inspected, run through a
-  repo's `query!/1` (a test, a console, a non-Ecto migration tool) or
-  wrapped otherwise; `partition_by_month/2` and `default_exclusion/1`
-  are the `Ecto.Migration.execute/1` wrappers.
+  statements as lists of strings, to copy into a migration (see "Copy
+  the SQL into the migration"), inspect, or run through a repo's
+  `query!/1` (a test, a console, a non-Ecto migration tool);
+  `partition_by_month/2` and `default_exclusion/1` are the
+  `Ecto.Migration.execute/1` wrappers, usable only inside a running
+  migration.
   """
 
   alias AshDiscreteBusinessEvents.Retention

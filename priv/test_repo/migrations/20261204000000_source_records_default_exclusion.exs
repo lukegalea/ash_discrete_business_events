@@ -10,11 +10,14 @@ defmodule AshDiscreteBusinessEvents.Test.Repo.Migrations.SourceRecordsDefaultExc
   `20261017100000_partition_source_records` (already applied on databases,
   so left as it was) gave the month partitions the exclusion but not the
   catch-all: two overlapping periods of one identity could coexist while
-  their month was still unsliced. This adds it through
-  `AshDiscreteBusinessEvents.Retention.Migration.default_exclusion/1` — the
-  helper a host with an already-partitioned table uses — whose SQL checks
-  the catalog first, so running it twice (or on a table that has it) is a
-  no-op.
+  their month was still unsliced. This adds it.
+
+  The SQL is copied from
+  `AshDiscreteBusinessEvents.Retention.Migration.default_exclusion_sql/1`,
+  not called: a migration is history and must not change when the
+  package does (the pattern the Retention.Migration moduledoc asks hosts
+  to follow). It checks the catalog first, so running it twice (or on a
+  table that has it) is a no-op.
 
   Irreversible on purpose: the exclusion is the intended state, and
   re-opening the hole has no use.
@@ -22,10 +25,42 @@ defmodule AshDiscreteBusinessEvents.Test.Repo.Migrations.SourceRecordsDefaultExc
 
   use Ecto.Migration
 
-  alias AshDiscreteBusinessEvents.Retention.Migration, as: PartitionMigration
-
   def up do
-    PartitionMigration.default_exclusion("source_records")
+    execute(~S"""
+    DO $do$
+    DECLARE
+      parent oid := to_regclass('"source_records"');
+      default_oid oid;
+      excl_name text;
+    BEGIN
+      IF parent IS NULL THEN
+        RAISE EXCEPTION 'table % does not exist', '"source_records"';
+      END IF;
+
+      SELECT partdefid INTO default_oid FROM pg_partitioned_table WHERE partrelid = parent;
+
+      IF default_oid IS NULL OR default_oid = 0 THEN
+        RAISE EXCEPTION 'table % has no DEFAULT partition', '"source_records"';
+      END IF;
+
+      SELECT relname || '_identity_excl' INTO excl_name FROM pg_class WHERE oid = default_oid;
+
+      IF octet_length(excl_name) > 63 THEN
+        RAISE EXCEPTION 'constraint name % exceeds the 63-byte identifier limit', excl_name;
+      END IF;
+
+      IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint WHERE conrelid = default_oid AND conname = excl_name
+      ) THEN
+        EXECUTE format(
+          'ALTER TABLE %s ADD CONSTRAINT %I EXCLUDE USING gist (source WITH =, stream WITH =, external_id WITH =, region WITH =, valid_at WITH &&)',
+          default_oid::regclass,
+          excl_name
+        );
+      END IF;
+    END
+    $do$
+    """)
   end
 
   def down do

@@ -14,6 +14,10 @@ defmodule AshDiscreteBusinessEvents.Fixtures.Domain do
 
   resources do
     resource AshDiscreteBusinessEvents.Fixtures.SourceRecord
+    resource AshDiscreteBusinessEvents.Fixtures.MemberScopedSourceRecord
+    resource AshDiscreteBusinessEvents.Fixtures.RegionMembership
+    resource AshDiscreteBusinessEvents.Fixtures.TenantSourceRecord
+    resource AshDiscreteBusinessEvents.Fixtures.RegionScopedSourceRecord
     resource AshDiscreteBusinessEvents.Fixtures.GuardedSourceRecord
     resource AshDiscreteBusinessEvents.Fixtures.Ledger
     resource AshDiscreteBusinessEvents.Fixtures.Ledger.SimulationEvent

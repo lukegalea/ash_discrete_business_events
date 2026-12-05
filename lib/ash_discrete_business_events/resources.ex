@@ -273,6 +273,33 @@ defmodule AshDiscreteBusinessEvents.Resources do
           prepare {AshDiscreteBusinessEvents.SourceRecord.Preparations.At, []}
         end
 
+        read :history do
+          description """
+          Every landed version of a record: the superseded versions and the
+          current one. A plain read of the temporal layer answers at one
+          instant; this one answers every period. `region` narrows to one
+          record; without it, the versions of the record in every region
+          the actor may read are returned, each carrying its `region`.
+          Sorted by `region`, then `valid_at` (oldest period first), then
+          `id`, so each region's versions form one unbroken timeline.
+          Authorized and scoped to the tenant like every other read;
+          related reads and policy subqueries answer at now. An explicit
+          `as_of` is refused (`SourceRecord.HistoryAsOf`).
+          """
+
+          argument :source, :atom, allow_nil?: false, public?: true
+          argument :stream, :atom, allow_nil?: false, public?: true
+          argument :external_id, :string, allow_nil?: false, public?: true
+          argument :region, :atom, allow_nil?: true, public?: true
+
+          pagination keyset?: true, required?: false
+
+          # Same reasoning as `:by_identity` for the filter; the
+          # preparation also lifts the root query's time pin (see its
+          # moduledoc).
+          prepare {AshDiscreteBusinessEvents.SourceRecord.Preparations.History, []}
+        end
+
         create :open_period do
           description """
           First landing for an identity — opens the observation period at
@@ -386,6 +413,8 @@ defmodule AshDiscreteBusinessEvents.Resources do
           action: :at,
           args: [:source, :stream, :external_id, :region, :as_of],
           not_found_error?: false
+
+        define :history, action: :history, args: [:source, :stream, :external_id]
 
         define :advance_cursor, action: :advance_cursor, args: [:cursor]
         define :reset_cursor, action: :reset_cursor
