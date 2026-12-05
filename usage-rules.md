@@ -102,38 +102,10 @@ platform through.
 - Identity attributes must be globally unique across concurrent tests —
   two tests landing the same external id deadlock on the exclusion
   constraint's row locks (the ash:testing deadlock rule).
-- The raw table is RANGE-partitioned by `fetched_at`, monthly (BIZEV-12).
-  ash_postgres codegen cannot write the partitioning (Postgres refuses
-  the temporal primary key and the identity exclusion on a table
-  partitioned by a column neither includes): let codegen create the
-  plain table from the resource, then convert it in a migration of your
-  own with the SQL of
-  `Retention.Migration.partition_by_month_sql("<table>", months: [...])`
-  — never copy the column list by hand. The identity exclusion is
-  enforced per partition, DEFAULT included
-  (`Retention.Migration.default_exclusion_sql/1` adds it to a table
-  partitioned without it; that migration's `down` leaves it in place).
-  The conversion locks the plain table `ACCESS EXCLUSIVE` before it reads
-  a row, so it must run inside the migration's transaction: never
-  `@disable_ddl_transaction` on that migration.
-- Copy that SQL into the migration's `execute/1` calls; never call the
-  package from a migration. A migration is history, and a call runs
-  whatever SQL the package version installed later returns. The
-  `execute/1` wrappers (`partition_by_month/2`, `default_exclusion/1`)
-  work only inside a running migration; from a console, run the `*_sql`
-  statements through `Repo.query!/1`.
-- Schedule `Retention.ensure_partitions!(repo, "<table>", months_ahead: n)`
-  (an Oban cron worker in your app, daily is plenty): it keeps the current
-  month and the next `n` partitioned, each with the identity exclusion,
-  and moves rows that already landed in DEFAULT into their new month.
-  `Retention.ensure_partition!/2,3` does one month. Both take a
-  transaction-level advisory lock keyed on the table, so running the
-  schedule on several nodes is safe; never wrap them in a lock of your
-  own. Rows outside any explicit month land in DEFAULT, which
-  `purge_before/3` never drops.
-- After partitioning, a codegen migration that re-creates the primary
-  key or the identity on the parent fails on the partitioned table: edit
-  such a migration by hand.
+- The raw table is a plain table that `mix ash.codegen` creates and
+  changes from the resource. Never partition it (it would break the
+  temporal primary key and the identity exclusion; see the README's
+  *Retention & GDPR*), and never hand-write its migrations.
 
 ## Working with the ledger (BIZEV-4)
 
@@ -345,18 +317,31 @@ platform through.
 
 ## Retention & erasure (BIZEV-12)
 
-- Purge with `Retention.purge_before/3` (`before:`, `region:`,
-  `confirmed: true` — it refuses without the opt-in). Whole monthly
-  partitions drop; each drop records a `:"retention.partition_purged"`
-  tombstone with structural facts only.
+- Purge old history with `Retention.purge_ended_before(resource, cutoff,
+  ledger: ..., region: ...)` (`batch_size:` default 1000). It deletes
+  the region's versions whose period ended before `cutoff`, in every
+  tenant of the table, in batches of short statements, and never an
+  open-ended (current) version. The cutoff must be in the past (a
+  future one raises). It records a `:"retention.versions_purged"`
+  tombstone first when there is anything to delete; the tombstone means
+  a purge to that cutoff started, not that it finished. Schedule it
+  yourself (an Oban cron worker), outside a transaction, from trusted
+  code: it is SQL, so no policy runs.
+- Purged history is lost, not hidden: `:at` and `:history` before the
+  cutoff return only what survived, and `Mappings.Backfill` refuses a
+  range that starts before `Retention.purged_before/3`.
+- After upgrading, run `mix ash.codegen`: the `:source_record` macro
+  declares the index the purge needs (`<table>_ended_versions_index`,
+  built concurrently). A table other than `source_records` is named to
+  the macro: `{:source_record, table: "raw_records"}`.
 - Erase a subject with `Retention.erase_subject/4,5`: the
   `:"retention.subject_erased"` tombstone is recorded first, then the
   raw rows are deleted. Erasure is local — the next sync re-lands the
   subject's current state as new history.
 - Never put payload values in a tombstone.
 - A multitenant or owned ledger passes `record_opts:` (`tenant:`,
-  `actor:`, `authorize?:`) and `context:` to either action. A host whose
-  erasure is its own builds the same tombstone with
+  `actor:`, `authorize?:`) and `context:` to either function. A host
+  whose erasure is its own builds the same tombstone with
   `Retention.tombstone/5` and records it through its ledger's `record`.
 
 ## The BPMN trigger bridge (BIZEV-13)

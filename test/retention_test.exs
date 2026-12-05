@@ -4,22 +4,26 @@
 
 defmodule AshDiscreteBusinessEvents.RetentionTest do
   @moduledoc """
-  Retention & GDPR for the raw layer (§9 risk 5): the partitioned raw
-  table, drop-partition purge as an explicit audited operator action
-  (ledger tombstones, structural facts only), erasure-as-event, and the
-  PII lint. Explicitly does NOT resolve ADR 0024 platform-wide.
+  Retention & GDPR for the raw layer (§9 risk 5): purging ended versions
+  in batches (never a current version, never with a future cutoff; a
+  tombstone first), the index's name, erasure-as-event
+  (ledger tombstones, structural facts only), and the PII lint.
+  Explicitly does NOT resolve ADR 0024 platform-wide.
   """
 
   use ExUnit.Case, async: false
 
   require Ash.Query
 
-  alias AshDiscreteBusinessEvents.Fixtures.{Ledger, SourceRecord}
+  alias AshDiscreteBusinessEvents.Fixtures.{Ledger, Observations, SourceRecord}
+
   alias AshDiscreteBusinessEvents.Info
   alias AshDiscreteBusinessEvents.Retention
   alias AshDiscreteBusinessEvents.Test.Repo
 
   @moduletag :db
+
+  @cutoff ~U[2025-01-01 00:00:00.000000Z]
 
   setup do
     Ecto.Adapters.SQL.Sandbox.checkout(Repo)
@@ -27,180 +31,219 @@ defmodule AshDiscreteBusinessEvents.RetentionTest do
     :ok
   end
 
-  # ── the partition strategy ─────────────────────────────────────────────
+  # ── purging ended versions ─────────────────────────────────────────────
 
-  describe "the partitioned raw layer" do
-    test "landings route to the month's partition; the DEFAULT catches unsliced months" do
-      # An October observation (the fixture year has an explicit October).
-      Retention.ensure_partition!(SourceRecord, "2026-10")
+  describe "purge_ended_before" do
+    test "an unchanged record first seen long ago keeps its current version" do
+      id = Observations.external_id()
+      land!(id, ~U[2016-03-01 00:00:00Z], "Qualification")
 
-      oct =
-        SourceRecord.land!(%{
-          source: :salesforce,
-          stream: :opportunity,
-          external_id: "retention-oct-1",
-          region: :us,
-          residency_tag: "us",
-          raw_payload: %{"stage" => "Proposal"},
-          source_metadata: %{"adapter" => "retention-test"},
-          cursor: %{"system_modstamp" => "2026-10-01T00:00:00+0000"},
-          fetched_at: ~U[2026-10-01 10:00:00Z]
-        })
+      assert {:ok, %{deleted: 0, batches: 0}} =
+               Retention.purge_ended_before(SourceRecord, DateTime.utc_now(),
+                 ledger: Ledger,
+                 region: :us
+               )
 
-      # A February observation — the partition is ensured explicitly.
-      Retention.ensure_partition!(SourceRecord, "2026-02")
+      assert periods(id) == [{~U[2016-03-01 00:00:00.000000Z], nil}]
 
-      feb =
-        SourceRecord.land!(%{
-          source: :salesforce,
-          stream: :opportunity,
-          external_id: "retention-feb-1",
-          region: :us,
-          residency_tag: "us",
-          raw_payload: %{"stage" => "Won"},
-          source_metadata: %{"adapter" => "retention-test"},
-          cursor: %{"system_modstamp" => "2026-02-01T00:00:00+0000"},
-          fetched_at: ~U[2026-02-01 10:00:00Z]
-        })
+      assert %{raw_payload: %{"StageName" => "Qualification"}} =
+               SourceRecord.by_identity!(:salesforce, :opportunity, id, :us)
 
-      assert partition_of(oct.id) == "source_records_2026_10"
-      assert partition_of(feb.id) == "source_records_2026_02"
+      # Nothing to delete: nothing deleted and no tombstone.
+      assert Ledger.by_subject!(:us, "source_records") == []
     end
 
-    test "ensure_partition! is idempotent and creates the identity exclusion" do
-      assert :ok = Retention.ensure_partition!(SourceRecord, "2026-03")
-      assert :ok = Retention.ensure_partition!(SourceRecord, "2026-03")
+    test "deletes the versions that ended before the cutoff and keeps the rest" do
+      ids = seed!()
 
-      %{rows: rows} =
+      assert Retention.purged_before(SourceRecord, Ledger, :us) == nil
+
+      assert {:ok, %{deleted: 3, batches: 1}} =
+               Retention.purge_ended_before(SourceRecord, @cutoff, ledger: Ledger, region: :us)
+
+      assert periods_of(ids) == expected_after_purge()
+
+      # The cutoff is readable back, in the purged region only.
+      assert Retention.purged_before(SourceRecord, Ledger, :us) == @cutoff
+      assert Retention.purged_before(SourceRecord, Ledger, :ca) == nil
+
+      # The tombstone: structural facts only.
+      assert [tombstone] = Ledger.by_subject!(:us, "source_records")
+      assert tombstone.action == :"retention.versions_purged"
+
+      assert tombstone.data == %{
+               "table" => "source_records",
+               "region" => "us",
+               "ended_before" => "2025-01-01T00:00:00.000000Z"
+             }
+
+      # A second run finds nothing: no deletion, no second tombstone.
+      assert {:ok, %{deleted: 0, batches: 0}} =
+               Retention.purge_ended_before(SourceRecord, @cutoff, ledger: Ledger, region: :us)
+
+      assert [_one] = Ledger.by_subject!(:us, "source_records")
+    end
+
+    test "batch_size: 1 gives the same result, one row per batch" do
+      ids = seed!()
+
+      assert {:ok, %{deleted: 3, batches: 3}} =
+               Retention.purge_ended_before(SourceRecord, @cutoff,
+                 ledger: Ledger,
+                 region: :us,
+                 batch_size: 1
+               )
+
+      assert periods_of(ids) == expected_after_purge()
+    end
+
+    test "another region is untouched" do
+      ca = Observations.external_id()
+      land!(ca, ~U[2019-01-01 00:00:00Z], "Qualification", region: :ca, residency_tag: "ca")
+      land!(ca, ~U[2020-01-01 00:00:00Z], "Proposal", region: :ca, residency_tag: "ca")
+      us = Observations.external_id()
+      land!(us, ~U[2019-01-01 00:00:00Z], "Qualification")
+      land!(us, ~U[2020-01-01 00:00:00Z], "Proposal")
+
+      assert {:ok, %{deleted: 1, batches: 1}} =
+               Retention.purge_ended_before(SourceRecord, @cutoff, ledger: Ledger, region: :us)
+
+      assert periods(us) == [{~U[2020-01-01 00:00:00.000000Z], nil}]
+      assert length(periods(ca)) == 2
+      assert Ledger.by_subject!(:ca, "source_records") == []
+
+      assert {:ok, %{deleted: 1, batches: 1}} =
+               Retention.purge_ended_before(SourceRecord, @cutoff, ledger: Ledger, region: :ca)
+
+      assert periods(ca) == [{~U[2020-01-01 00:00:00.000000Z], nil}]
+    end
+
+    test "a refused tombstone deletes nothing" do
+      id = Observations.external_id()
+      land!(id, ~U[2019-01-01 00:00:00Z], "Qualification")
+      land!(id, ~U[2020-01-01 00:00:00Z], "Proposal")
+
+      # The fixture ledger refuses a blocked actor at the append.
+      assert_raise Ash.Error.Forbidden, fn ->
+        Retention.purge_ended_before(SourceRecord, @cutoff,
+          ledger: Ledger,
+          region: :us,
+          record_opts: [actor: %{blocked?: true}]
+        )
+      end
+
+      assert length(periods(id)) == 2
+    end
+
+    test "refuses missing and invalid options" do
+      assert {:error, {:missing_option, :ledger}} =
+               Retention.purge_ended_before(SourceRecord, @cutoff, region: :us)
+
+      assert {:error, {:missing_option, :region}} =
+               Retention.purge_ended_before(SourceRecord, @cutoff, ledger: Ledger)
+
+      assert_raise ArgumentError, ~r/batch_size/, fn ->
+        Retention.purge_ended_before(SourceRecord, @cutoff,
+          ledger: Ledger,
+          region: :us,
+          batch_size: 0
+        )
+      end
+
+      assert_raise ArgumentError, ~r/DateTime/, fn ->
+        Retention.purge_ended_before(SourceRecord, ~D[2025-01-01], ledger: Ledger, region: :us)
+      end
+    end
+
+    test "refuses a cutoff in the future and deletes nothing" do
+      id = Observations.external_id()
+      land!(id, ~U[2019-01-01 00:00:00Z], "Qualification")
+      land!(id, ~U[2020-01-01 00:00:00Z], "Proposal")
+
+      # A year ahead instead of a year back would take every ended version.
+      future = DateTime.add(DateTime.utc_now(), 365, :day)
+
+      assert_raise ArgumentError, ~r/must not be in the future/, fn ->
+        Retention.purge_ended_before(SourceRecord, future, ledger: Ledger, region: :us)
+      end
+
+      assert length(periods(id)) == 2
+      assert Ledger.by_subject!(:us, "source_records") == []
+      assert Retention.purged_before(SourceRecord, Ledger, :us) == nil
+    end
+
+    test "the ended-versions index serves the purge's predicate" do
+      # Enough ended versions, in two regions, for the planner to choose
+      # between the indexes on cost rather than on empty-table defaults.
+      Repo.query!("""
+      INSERT INTO source_records
+        (source, stream, external_id, region, residency_tag, raw_payload, fetched_at, valid_at)
+      SELECT 'salesforce', 'opportunity', 'index-' || g, r, r, '{}'::jsonb, t, tstzrange(t, t + interval '1 day')
+      FROM generate_series(1, 5000) AS g,
+           LATERAL (SELECT CASE WHEN g % 2 = 0 THEN 'us' ELSE 'ca' END AS r,
+                           timestamptz '2015-01-01 00:00:00+00' + g * interval '1 day' AS t) AS v
+      """)
+
+      Repo.query!("ANALYZE source_records")
+
+      %{rows: plan} =
         Repo.query!(
-          "SELECT count(*) FROM pg_constraint WHERE conname = 'source_records_2026_03_identity_excl'"
+          "EXPLAIN SELECT id, valid_at FROM source_records " <>
+            "WHERE region = $1 AND NOT upper_inf(valid_at) AND upper(valid_at) < $2",
+          ["us", ~U[2015-02-01 00:00:00Z]]
         )
 
-      assert rows == [[1]]
+      assert plan |> List.flatten() |> Enum.join("\n") =~ "source_records_ended_versions_index"
     end
   end
 
-  # ── drop-partition purge ───────────────────────────────────────────────
+  # ── the ended-versions index's name ────────────────────────────────────
 
-  describe "purge_before" do
-    test "refuses without explicit confirmation" do
-      assert {:error, :unconfirmed} =
-               Retention.purge_before(SourceRecord, Ledger,
-                 before: ~U[2026-03-01 00:00:00Z],
-                 region: :us
-               )
+  describe "the ended-versions index" do
+    test "is named after the table the macro is given, and built concurrently" do
+      assert [index] = AshPostgres.DataLayer.Info.custom_indexes(SourceRecord)
+      assert index.name == "source_records_ended_versions_index"
+      assert index.concurrently
+
+      module =
+        compile_source_record!(RawRecord, {:source_record, table: "raw_records"}, "raw_records")
+
+      assert [%{name: "raw_records_ended_versions_index", concurrently: true}] =
+               AshPostgres.DataLayer.Info.custom_indexes(module)
     end
 
-    test "drops old partitions, records structural tombstones, keeps everything else" do
-      Retention.ensure_partition!(SourceRecord, "2026-01")
-
-      # An OLD observation (droppable: the partition ends Feb 1) …
-      old =
-        SourceRecord.land!(%{
-          source: :salesforce,
-          stream: :opportunity,
-          external_id: "retention-old-1",
-          region: :us,
-          residency_tag: "us",
-          raw_payload: %{"stage" => "Prospecting"},
-          source_metadata: %{"adapter" => "retention-test"},
-          cursor: %{"system_modstamp" => "2026-01-15T00:00:00+0000"},
-          fetched_at: ~U[2026-01-15 10:00:00Z]
-        })
-
-      # …and a NEW one (kept: its partition ends long after the cutoff).
-      kept =
-        SourceRecord.land!(%{
-          source: :salesforce,
-          stream: :opportunity,
-          external_id: "retention-keep-1",
-          region: :us,
-          residency_tag: "us",
-          raw_payload: %{"stage" => "Won"},
-          source_metadata: %{"adapter" => "retention-test"},
-          cursor: %{"system_modstamp" => "2026-10-01T00:00:00+0000"},
-          fetched_at: ~U[2026-10-01 10:00:00Z]
-        })
-
-      # The cutoff April 1: January, February AND March partitions end
-      # at/before it (the migration slices the whole fixture year).
-      assert {:ok, %{dropped: dropped, rows: rows, tombstones: tombstones}} =
-               Retention.purge_before(
-                 SourceRecord,
-                 Ledger,
-                 before: ~U[2026-04-01 00:00:00Z],
-                 region: :us,
-                 confirmed: true
-               )
-
-      assert dropped == [
-               "source_records_2026_01",
-               "source_records_2026_02",
-               "source_records_2026_03"
-             ]
-
-      assert rows == 1
-      assert tombstones == 3
-
-      # The old rows are GONE; the new ones stand.
-      assert SourceRecord
-             |> Ash.Query.filter(external_id == ^old.external_id)
-             |> Ash.read!(authorize?: false) == []
-
-      kept_row =
-        SourceRecord
-        |> Ash.Query.filter(external_id == ^kept.external_id)
-        |> Ash.read_one!(authorize?: false)
-
-      assert kept_row.id == kept.id
-
-      # The tombstone: a ledger row carrying STRUCTURAL facts only.
-      tombstones =
-        Ledger.by_subject!(:us, "source_records_2026_01")
-
-      assert length(tombstones) == 1
-
-      tombstone = hd(tombstones)
-      assert tombstone.action == :"retention.partition_purged"
-      assert tombstone.data == %{"partition" => "source_records_2026_01", "rows" => 1}
-      refute Map.has_key?(tombstone.data, "payload")
+    test "a table other than the one named to the macro refuses to compile" do
+      assert_raise ArgumentError, ~r/source_record, table: "raw_records"/, fn ->
+        compile_source_record!(Mismatched, :source_record, "raw_records")
+      end
     end
+  end
 
-    test "the DEFAULT partition is never dropped" do
-      # Land WITHOUT ensuring a month — the row falls into the DEFAULT.
-      _ =
-        SourceRecord.land!(%{
-          source: :salesforce,
-          stream: :opportunity,
-          external_id: "retention-default-1",
-          region: :us,
-          residency_tag: "us",
-          raw_payload: %{"stage" => "Won"},
-          source_metadata: %{"adapter" => "retention-test"},
-          cursor: %{"system_modstamp" => "2030-01-01T00:00:00+0000"},
-          fetched_at: ~U[2030-01-01 10:00:00Z]
-        })
+  # A SourceRecord compiled at runtime (never migrated, in no domain). The
+  # protocol-consolidation warning a runtime-compiled resource prints is
+  # captured.
+  defp compile_source_record!(name, macro_arg, table) do
+    module = Module.concat(__MODULE__, name)
 
-      # A 2030 fetch lives in the DEFAULT partition (all explicit months
-      # end 2027-01) — the purge drops every explicit old month but
-      # NEVER the DEFAULT (mixed data; purge it consciously by erasure).
-      assert {:ok, %{dropped: dropped}} =
-               Retention.purge_before(
-                 SourceRecord,
-                 Ledger,
-                 before: ~U[2031-01-01 00:00:00Z],
-                 region: :us,
-                 confirmed: true
-               )
+    quoted =
+      quote do
+        defmodule unquote(module) do
+          use Ash.Resource,
+            data_layer: AshPostgres.DataLayer,
+            validate_domain_inclusion?: false
 
-      assert "source_records_default" not in dropped
-      assert length(dropped) == 12
+          use AshDiscreteBusinessEvents.Resources, unquote(macro_arg)
 
-      assert %{rows: [[default_rows]]} =
-               Repo.query!("SELECT count(*) FROM source_records_default")
+          postgres do
+            table unquote(table)
+            repo AshDiscreteBusinessEvents.Test.Repo
+            migrate? false
+          end
+        end
+      end
 
-      assert default_rows == 1
-    end
+    ExUnit.CaptureIO.capture_io(:stderr, fn -> Code.compile_quoted(quoted) end)
+    module
   end
 
   # ── erasure-as-event ───────────────────────────────────────────────────
@@ -397,7 +440,7 @@ defmodule AshDiscreteBusinessEvents.RetentionTest do
              }
 
       assert Retention.tombstone_kinds() == [
-               :"retention.partition_purged",
+               :"retention.versions_purged",
                :"retention.subject_erased"
              ]
     end
@@ -464,13 +507,82 @@ defmodule AshDiscreteBusinessEvents.RetentionTest do
     end
   end
 
-  defp partition_of(record_id) do
-    %{rows: [[name]]} =
-      Repo.query!(
-        "SELECT tableoid::regclass::text FROM source_records WHERE id = $1",
-        [Ecto.UUID.dump!(record_id)]
+  # ── purge fixtures ─────────────────────────────────────────────────────
+
+  defp land!(external_id, fetched_at, stage, overrides \\ []) do
+    Observations.land!(
+      [external_id: external_id, raw_payload: %{"StageName" => stage}, fetched_at: fetched_at] ++
+        overrides
+    )
+  end
+
+  # One record per case, all in :us. Before @cutoff (2025-01-01) three
+  # versions ended: `changed`'s first, `deleted`'s first and
+  # `closed_old`'s only one.
+  defp seed! do
+    ids =
+      Map.new(
+        [:unchanged, :changed, :at_cutoff, :deleted, :closed_old, :closed_recent],
+        &{&1, Observations.external_id()}
       )
 
-    name
+    # First seen long ago and never changed: its only version is current.
+    land!(ids.unchanged, ~U[2018-01-01 00:00:00Z], "Qualification")
+
+    land!(ids.changed, ~U[2019-01-01 00:00:00Z], "Qualification")
+    land!(ids.changed, ~U[2020-06-01 00:00:00Z], "Proposal")
+    land!(ids.changed, ~U[2025-06-01 00:00:00Z], "Closed Won")
+
+    # The first version ends at the cutoff, not before it.
+    land!(ids.at_cutoff, ~U[2024-01-01 00:00:00Z], "Qualification")
+    land!(ids.at_cutoff, @cutoff, "Proposal")
+
+    # Deleted at the source: the version with the deletion marker is the
+    # current one, open-ended.
+    land!(ids.deleted, ~U[2019-03-01 00:00:00Z], "Qualification")
+
+    land!(ids.deleted, ~U[2020-03-01 00:00:00Z], "Qualification",
+      raw_payload: %{"StageName" => "Qualification", "IsDeleted" => "true"},
+      source_metadata: %{"adapter" => "bulk20", "deleted" => true}
+    )
+
+    # Closed without a successor, as a temporal destroy leaves a record
+    # (the macro has no destroy action, so the period is closed in SQL).
+    land!(ids.closed_old, ~U[2019-05-01 00:00:00Z], "Qualification")
+    close!(ids.closed_old, ~U[2020-05-01 00:00:00Z])
+    land!(ids.closed_recent, ~U[2019-05-01 00:00:00Z], "Qualification")
+    close!(ids.closed_recent, ~U[2025-06-01 00:00:00Z])
+
+    ids
+  end
+
+  defp expected_after_purge do
+    %{
+      unchanged: [{~U[2018-01-01 00:00:00.000000Z], nil}],
+      changed: [
+        {~U[2020-06-01 00:00:00.000000Z], ~U[2025-06-01 00:00:00.000000Z]},
+        {~U[2025-06-01 00:00:00.000000Z], nil}
+      ],
+      at_cutoff: [{~U[2024-01-01 00:00:00.000000Z], @cutoff}, {@cutoff, nil}],
+      deleted: [{~U[2020-03-01 00:00:00.000000Z], nil}],
+      closed_old: [],
+      closed_recent: [{~U[2019-05-01 00:00:00.000000Z], ~U[2025-06-01 00:00:00.000000Z]}]
+    }
+  end
+
+  defp close!(external_id, at) do
+    Repo.query!(
+      "UPDATE source_records SET valid_at = tstzrange(lower(valid_at), $2) " <>
+        "WHERE external_id = $1 AND upper_inf(valid_at)",
+      [external_id, at]
+    )
+  end
+
+  defp periods_of(ids), do: Map.new(ids, fn {name, id} -> {name, periods(id)} end)
+
+  defp periods(external_id) do
+    external_id
+    |> Observations.history()
+    |> Enum.map(&{&1.valid_at.lower, &1.valid_at.upper})
   end
 end

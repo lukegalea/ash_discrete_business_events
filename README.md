@@ -102,7 +102,7 @@ end
 | **BIZEV-8** | Temporal canonical projections over the ledger, with a package-owned region-scoped drain |
 | **BIZEV-9** | Corrections & late-arrival semantics |
 | **BIZEV-10** | Simulation twin (closes SIM-NAMESPACE-ISOLATION) |
-| **BIZEV-12** | Retention & GDPR: partitioned raw layer, audited purge, erasure-as-event, PII lint |
+| **BIZEV-12** | Retention & GDPR: batched purge of ended versions, erasure-as-event, PII lint |
 | **BIZEV-13** | The BPMN trigger bridge: nudge-on-append + sweep, `process_ref` |
 
 All of the slices above are on `main`. Demos follow [the honest demo
@@ -902,109 +902,131 @@ Raw SaaS payloads are the erasable class; ledger canonical payloads are
 only). This slice gives the raw layer its retention machinery.
 Explicitly does NOT resolve ADR 0024 platform-wide.
 
-**The partitioned raw layer**: SourceRecord's table is RANGE-partitioned
-by `fetched_at` (the observation instant — §1.3's period basis),
-monthly. ash_postgres codegen cannot write the partitioning: Postgres
-refuses the temporal primary key `(id, valid_at WITHOUT OVERLAPS)` and
-the identity exclusion on a table partitioned by `fetched_at`, which
-neither includes, and cannot partition a table in place. So after the
-codegen migration has created the plain table from the resource, a
-migration of the host's converts it — from the table codegen wrote, no
-hand-copied column list. Print its SQL once, from `iex -S mix`:
+**What retention deletes.** The raw table keeps every version of every
+record: a version's period is `valid_at = [fetched_at, next
+observation)`, and the current version's period is open-ended.
+`Retention.purge_ended_before/3` deletes, in one region, the versions
+whose period ended before a cutoff (`upper(valid_at) < cutoff`). The
+cutoff must be in the past: a future one raises `ArgumentError`, so a
+sign slip (a year ahead instead of a year back) deletes nothing.
 
 ```elixir
-"source_records"
-|> AshDiscreteBusinessEvents.Retention.Migration.partition_by_month_sql(
-  months: ["2026-12", "2027-01"]
-)
-|> Enum.each(&IO.puts(&1 <> "\n"))
-```
-
-and copy each statement into the migration:
-
-```elixir
-defmodule MyApp.Repo.Migrations.PartitionSourceRecords do
-  use Ecto.Migration
-
-  # Copied from Retention.Migration.partition_by_month_sql/2; do not regenerate.
-  def up do
-    execute(~S"""
-    DO $do$
-    …
-    $do$
-    """)
-
-    execute(~S"""
-    LOCK TABLE "source_records" IN ACCESS EXCLUSIVE MODE
-    """)
-
-    # … every statement it printed, in order
-  end
-
-  def down, do: raise(Ecto.MigrationError, "partitioning is not reversed automatically")
-end
-```
-
-Copy the SQL rather than calling the package from the migration: a
-migration is history and must run the same way on a database created
-later, while a call runs whatever SQL the package version installed then
-returns (a fix or a rename changes the old migration; a removed function
-stops it compiling). The `execute/1` wrappers (`partition_by_month/2`,
-`default_exclusion/1`) call `Ecto.Migration.execute/1`, which works only
-inside a migration the migration runner is running; from a console, run
-the `*_sql` statements through the repo (`Repo.query!/1`, inside a
-transaction for `partition_by_month_sql/2`).
-
-A DEFAULT partition catches unsliced months. Every partition, DEFAULT
-included, carries the identity exclusion (the identity is enforced WITHIN
-a partition; cross-month overlaps are precluded operationally — periods
-are `[fetched_at, next observation)` and backdated landings are
-refused). A table partitioned before DEFAULT carried it gets it with
-the SQL of `Retention.Migration.default_exclusion_sql/1`, in a
-migration whose `down` leaves it in place.
-
-The conversion takes `LOCK TABLE … IN ACCESS EXCLUSIVE MODE` on the plain
-table before it reads a row, so a landing during the migration waits for
-it instead of writing into the table about to be dropped. Keep the
-migration in Ecto's DDL transaction (no `@disable_ddl_transaction`):
-outside a transaction Postgres refuses the lock and the conversion stops
-before it copies anything.
-
-Keep months ahead of the clock with a function the host schedules (an
-Oban cron worker, say):
-
-```elixir
-AshDiscreteBusinessEvents.Retention.ensure_partitions!(MyApp.Repo, "source_records",
-  months_ahead: 2
-)
-# [%{partition: "source_records_2026_12", created?: false, moved_from_default: 0}, …]
-```
-
-It is idempotent and runs in one transaction. A month whose rows already
-landed in DEFAULT (the schedule lapsed) is still created: its rows move
-out of DEFAULT into it. `Retention.ensure_partition!/2,3` does one month.
-Both take a transaction-level advisory lock keyed on the table
-(`pg_advisory_xact_lock`), so two nodes running the schedule at once
-serialize instead of racing to create the same month.
-
-**Drop-partition purge** — an explicit, audited operator action:
-
-```elixir
-AshDiscreteBusinessEvents.Retention.purge_before(
+AshDiscreteBusinessEvents.Retention.purge_ended_before(
   MyApp.Platform.SourceRecord,
-  MyApp.Platform.Ledger,
-  before: DateTime.add(DateTime.utc_now(), -365, :day),
+  DateTime.add(DateTime.utc_now(), -365, :day),
+  ledger: MyApp.Platform.Ledger,
   region: :us,
-  confirmed: true   # destructive; refuses without explicit opt-in
+  batch_size: 1_000                     # the default
 )
-# {:ok, %{dropped: ["source_records_2026_01", …], rows: 4_213, tombstones: 3}}
+# {:ok, %{deleted: 4_213, batches: 5}}
 ```
 
-Whole partitions drop at once (cheap, exact); each drop records a ledger
-tombstone — `:"retention.partition_purged"` with the partition name and
-row count. **Structural facts only** — never payloads (the leak rule).
-The DEFAULT partition is never dropped (mixed data; purge it by erasure
-or consciously by hand).
+**An operator job.** The purge is scoped to one region and spans every
+tenant of the table, as `erase_subject/5` does. With context
+(schema-per-tenant) multitenancy each tenant has its own table; the
+purge deletes from the table the resource names, not from each
+tenant's.
+
+**What it never deletes.** A version whose period is open-ended: the
+current version of every record, however long ago the record was first
+seen and however long it has gone unchanged. A record whose last version
+was closed without a successor (a temporal destroy) loses that version
+only once its end is before the cutoff. A record deleted at the source
+keeps its deletion-marker version, which is its current one. Versions of
+other regions are not touched, and neither is the ledger.
+
+**What it loses.** Purged versions are gone, and the raw history before
+the cutoff shows only what survived. The `:at` read at an instant before
+the cutoff leaves out every record whose version at that instant was
+purged, and `:history` starts at a record's oldest surviving version.
+`Retention.purged_before(source_record, ledger, region)` returns the
+latest cutoff a purge started to, and `Mappings.Backfill.run/1` refuses
+a range whose `from` is `nil` or before it
+(`{:error, {:range_purged, %{from:, purged_before:}}}`): a backfill
+cannot cover purged time.
+
+**How it deletes.** In batches of up to `batch_size` rows, each one
+`DELETE` statement, until a batch deletes nothing. The loop is bounded:
+the cutoff is in the past and only versions that have already ended
+match. Like erasure, it is SQL through the resource's repo, not an Ash
+action, so no policy runs: call it from trusted code. When there is
+anything to delete it first records a ledger tombstone,
+`:"retention.versions_purged"`, with the table, the region and the
+cutoff (**structural facts only** — never payloads, the leak rule); a
+refused tombstone deletes nothing. The tombstone is written before the
+first batch, so it means "a purge to this cutoff started", not that it
+finished; running the purge again deletes what a stopped run left.
+
+**The index.** The `:source_record` macro declares the index the
+predicate needs (`<table>_ended_versions_index`, on
+`region, upper(valid_at)` where the period has ended), so
+`mix ash.codegen` adds it to your migrations. It is built
+`CONCURRENTLY`, in a migration of its own that runs outside a
+transaction, so it does not block landing. A table other than
+`source_records` is named to the macro too:
+`use AshDiscreteBusinessEvents.Resources, {:source_record, table: "raw_records"}`
+(the resource does not compile when the two differ).
+
+**Hosts schedule it.** The package owns no processes. An Oban cron
+worker in your app:
+
+```elixir
+defmodule MyApp.Workers.PurgeEndedSourceVersions do
+  use Oban.Worker, queue: :maintenance, max_attempts: 3
+
+  @impl Oban.Worker
+  def perform(_job) do
+    cutoff = DateTime.add(DateTime.utc_now(), -365, :day)
+
+    for region <- [:us, :ca] do
+      {:ok, _counts} =
+        AshDiscreteBusinessEvents.Retention.purge_ended_before(
+          MyApp.Platform.SourceRecord,
+          cutoff,
+          ledger: MyApp.Platform.Ledger,
+          region: region
+        )
+    end
+
+    :ok
+  end
+end
+
+# config/config.exs
+config :my_app, Oban,
+  plugins: [
+    {Oban.Plugins.Cron,
+     crontab: [{"0 3 * * *", MyApp.Workers.PurgeEndedSourceVersions}]}
+  ]
+```
+
+Run it outside a transaction (an Oban job is), or every batch commits
+with the caller's transaction.
+
+**Why the raw table is not partitioned.** An earlier design (never
+released) partitioned it by `fetched_at`, month by month, and purged by
+dropping whole months. It was removed because:
+
+- **The key stops protecting the history.** On a table partitioned by
+  `fetched_at`, the primary key becomes `(id, fetched_at, valid_at
+  WITHOUT OVERLAPS)`. Every version has its own `fetched_at`, so the key
+  no longer stops two versions of one record from overlapping, and the
+  resource snapshot no longer matches the table.
+- **The identity exclusion only works per partition.**
+- **Purging can delete current data.** Dropping a month deletes the
+  *current* version of every record first seen in that month that has
+  not changed since.
+- **Codegen can't own the table.** Postgres 18 can't put the partition
+  column into a temporal key or an exclusion with equality, and it can't
+  partition an existing table in place.
+
+Partitioning may come back only if measured volume demands it. It would
+need a partition key that the temporal primary key and the identity
+exclusion both contain with equality (`fetched_at` is in neither), a
+migration that rebuilds the table (Postgres cannot partition one in
+place), and a way for `mix ash.codegen` to own the partitioned table
+(the generator emits the primary key and the exclusion on the parent and
+does not model partitions).
 
 **Erasure-as-event**: `Retention.erase_subject/5` records the tombstone
 FIRST — `:"retention.subject_erased"` with the subject descriptor — then

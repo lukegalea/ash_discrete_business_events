@@ -29,7 +29,7 @@ defmodule AshDiscreteBusinessEvents.MappingBackfillTest do
     RemapHost
   }
 
-  alias AshDiscreteBusinessEvents.{Lineage, Mappings}
+  alias AshDiscreteBusinessEvents.{Lineage, Mappings, Retention}
   alias AshDiscreteBusinessEvents.Mappings.Backfill
   alias AshDiscreteBusinessEvents.Test.Repo
   alias AshOpenLineage.Transport.InMemory
@@ -121,6 +121,34 @@ defmodule AshDiscreteBusinessEvents.MappingBackfillTest do
 
       assert {:error, :range_required} = Backfill.run(opts(v1, range: %{from: nil}))
       assert {:error, :range_required} = Backfill.run(opts(v1, range: nil))
+    end
+
+    test "a range that reaches back before the latest purge cutoff is refused" do
+      land!("0065fPURGE1", ~U[2025-01-05 10:00:00Z], "Qualification", "10")
+      land!("0065fPURGE1", ~U[2025-06-05 10:00:00Z], "Proposal", "20")
+      cutoff = ~U[2026-01-01 00:00:00.000000Z]
+
+      assert {:ok, %{deleted: 1}} =
+               Retention.purge_ended_before(
+                 AshDiscreteBusinessEvents.Fixtures.SourceRecord,
+                 cutoff,
+                 ledger: Ledger,
+                 region: :us
+               )
+
+      v1 = activate(CorpusHost)
+
+      for from <- [nil, ~U[2025-01-01 00:00:00Z], DateTime.add(cutoff, -1, :microsecond)],
+          dry_run? <- [true, false] do
+        assert {:error, {:range_purged, %{from: ^from, purged_before: ^cutoff}}} =
+                 Backfill.run(opts(v1, range: %{from: from, to: @window.to}, dry_run?: dry_run?))
+      end
+
+      assert InMemory.events() == []
+
+      # From the cutoff on, every version that landed is still there.
+      assert {:ok, %{dry_run?: true}} =
+               Backfill.run(opts(v1, range: %{from: cutoff, to: @window.to}))
     end
 
     test "a row that does not map stops a real run before it writes, and the dry-run names it" do
