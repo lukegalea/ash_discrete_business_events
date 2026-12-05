@@ -318,24 +318,30 @@ platform through.
 ## Retention & erasure (BIZEV-12)
 
 - Purge old history with `Retention.purge_ended_before(resource, cutoff,
-  ledger: ..., region: ...)` (`batch_size:` default 1000; `tenant:` for
-  a resource with attribute multitenancy). It deletes the region's
-  versions whose period ended before `cutoff`, in batches of short
-  transactions, and never an open-ended (current) version. It records a
-  `:"retention.versions_purged"` tombstone first when there is anything
-  to delete. Schedule it yourself (an Oban cron worker), outside a
-  transaction, from trusted code: it is SQL, so no policy runs.
+  ledger: ..., region: ...)` (`batch_size:` default 1000). It deletes
+  the region's versions whose period ended before `cutoff`, in every
+  tenant of the table, in batches of short statements, and never an
+  open-ended (current) version. The cutoff must be in the past (a
+  future one raises). It records a `:"retention.versions_purged"`
+  tombstone first when there is anything to delete; the tombstone means
+  a purge to that cutoff started, not that it finished. Schedule it
+  yourself (an Oban cron worker), outside a transaction, from trusted
+  code: it is SQL, so no policy runs.
+- Purged history is lost, not hidden: `:at` and `:history` before the
+  cutoff return only what survived, and `Mappings.Backfill` refuses a
+  range that starts before `Retention.purged_before/3`.
 - After upgrading, run `mix ash.codegen`: the `:source_record` macro
-  declares the index the purge needs (`source_record_ended_versions_index`).
+  declares the index the purge needs (`<table>_ended_versions_index`,
+  built concurrently). A table other than `source_records` is named to
+  the macro: `{:source_record, table: "raw_records"}`.
 - Erase a subject with `Retention.erase_subject/4,5`: the
   `:"retention.subject_erased"` tombstone is recorded first, then the
   raw rows are deleted. Erasure is local — the next sync re-lands the
   subject's current state as new history.
 - Never put payload values in a tombstone.
 - A multitenant or owned ledger passes `record_opts:` (`tenant:`,
-  `actor:`, `authorize?:`) and `context:` to either function (the
-  purge's own `tenant:` scopes the SourceRecord rows). A host whose
-  erasure is its own builds the same tombstone with
+  `actor:`, `authorize?:`) and `context:` to either function. A host
+  whose erasure is its own builds the same tombstone with
   `Retention.tombstone/5` and records it through its ledger's `record`.
 
 ## The BPMN trigger bridge (BIZEV-13)

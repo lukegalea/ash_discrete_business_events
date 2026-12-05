@@ -906,11 +906,13 @@ Explicitly does NOT resolve ADR 0024 platform-wide.
 record: a version's period is `valid_at = [fetched_at, next
 observation)`, and the current version's period is open-ended.
 `Retention.purge_ended_before/3` deletes, in one region, the versions
-whose period ended before a cutoff (`upper(valid_at) < cutoff`):
+whose period ended before a cutoff (`upper(valid_at) < cutoff`). The
+cutoff must be in the past: a future one raises `ArgumentError`, so a
+sign slip (a year ahead instead of a year back) deletes nothing.
 
 ```elixir
 AshDiscreteBusinessEvents.Retention.purge_ended_before(
-  MyApp.Platform.SourceRecord,          # or [repo: MyApp.Repo, table: "source_records"]
+  MyApp.Platform.SourceRecord,
   DateTime.add(DateTime.utc_now(), -365, :day),
   ledger: MyApp.Platform.Ledger,
   region: :us,
@@ -919,28 +921,51 @@ AshDiscreteBusinessEvents.Retention.purge_ended_before(
 # {:ok, %{deleted: 4_213, batches: 5}}
 ```
 
+**An operator job.** The purge is scoped to one region and spans every
+tenant of the table, as `erase_subject/5` does. With context
+(schema-per-tenant) multitenancy each tenant has its own table; the
+purge deletes from the table the resource names, not from each
+tenant's.
+
 **What it never deletes.** A version whose period is open-ended: the
 current version of every record, however long ago the record was first
 seen and however long it has gone unchanged. A record whose last version
 was closed without a successor (a temporal destroy) loses that version
 only once its end is before the cutoff. A record deleted at the source
 keeps its deletion-marker version, which is its current one. Versions of
-other regions, and with attribute multitenancy (`tenant:`) of other
-tenants, are not touched. The ledger is not touched: its rows cite a
-record by `id`, which every version of the record shares.
+other regions are not touched, and neither is the ledger.
 
-**How it deletes.** In batches of `batch_size` rows, each one `DELETE`
-in its own short transaction, until a batch deletes fewer rows than
-`batch_size`; rows another purge holds are skipped (`SKIP LOCKED`).
-Like erasure, it is SQL through the resource's repo, not an Ash action,
-so no policy runs: call it from trusted code. When there is anything to
-delete it first records a ledger tombstone,
+**What it loses.** Purged versions are gone, and the raw history before
+the cutoff shows only what survived. The `:at` read at an instant before
+the cutoff leaves out every record whose version at that instant was
+purged, and `:history` starts at a record's oldest surviving version.
+`Retention.purged_before(source_record, ledger, region)` returns the
+latest cutoff a purge started to, and `Mappings.Backfill.run/1` refuses
+a range whose `from` is `nil` or before it
+(`{:error, {:range_purged, %{from:, purged_before:}}}`): a backfill
+cannot cover purged time.
+
+**How it deletes.** In batches of up to `batch_size` rows, each one
+`DELETE` statement, until a batch deletes nothing. The loop is bounded:
+the cutoff is in the past and only versions that have already ended
+match. Like erasure, it is SQL through the resource's repo, not an Ash
+action, so no policy runs: call it from trusted code. When there is
+anything to delete it first records a ledger tombstone,
 `:"retention.versions_purged"`, with the table, the region and the
 cutoff (**structural facts only** — never payloads, the leak rule); a
-refused tombstone deletes nothing. The `:source_record` macro declares
-the index the predicate needs (`source_record_ended_versions_index`, on
+refused tombstone deletes nothing. The tombstone is written before the
+first batch, so it means "a purge to this cutoff started", not that it
+finished; running the purge again deletes what a stopped run left.
+
+**The index.** The `:source_record` macro declares the index the
+predicate needs (`<table>_ended_versions_index`, on
 `region, upper(valid_at)` where the period has ended), so
-`mix ash.codegen` adds it to your migrations.
+`mix ash.codegen` adds it to your migrations. It is built
+`CONCURRENTLY`, in a migration of its own that runs outside a
+transaction, so it does not block landing. A table other than
+`source_records` is named to the macro too:
+`use AshDiscreteBusinessEvents.Resources, {:source_record, table: "raw_records"}`
+(the resource does not compile when the two differ).
 
 **Hosts schedule it.** The package owns no processes. An Oban cron
 worker in your app:

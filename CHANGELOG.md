@@ -100,16 +100,26 @@ listed under **Changed** with what a dependent has to do.
   the object its stream selects `FROM`.
 - `Adapters.Sync.run/1` takes `adapter_opts:`, handed to the adapter on
   every batch (Bulk 2.0: `:max_polls`, `:poll_backoff`, `:sleep`).
-- **`Retention.purge_ended_before(resource_or_repo_opts, cutoff, opts)`**
+- **`Retention.purge_ended_before(source_record, cutoff, opts)`**
   deletes the versions of one region (`region:`) whose period ended
-  before `cutoff`, in batches (`batch_size:`, default 1000), each batch
-  in its own short transaction, and returns
-  `{:ok, %{deleted: n, batches: b}}`. It never deletes an open-ended
-  (current) version. With attribute multitenancy, `tenant:` scopes it.
-  It records a `:"retention.versions_purged"` tombstone in `ledger:`
-  first when there is anything to delete. Hosts schedule it (the README
-  has an Oban cron worker). The `:source_record` macro declares the
-  index it uses, `source_record_ended_versions_index`.
+  before `cutoff`, across every tenant of the table, in batches
+  (`batch_size:`, default 1000) until a batch deletes nothing, and
+  returns `{:ok, %{deleted: n, batches: b}}`. It never deletes an
+  open-ended (current) version, and refuses a cutoff in the future
+  (`ArgumentError`). It records a `:"retention.versions_purged"`
+  tombstone in `ledger:` first when there is anything to delete; the
+  tombstone means a purge to that cutoff started, not that it finished.
+  Hosts schedule it (the README has an Oban cron worker). The
+  `:source_record` macro declares the index it uses,
+  `<table>_ended_versions_index`, built concurrently;
+  `{:source_record, table: "..."}` names a table other than
+  `source_records`.
+- `Retention.purged_before(source_record, ledger, region)`: the latest
+  cutoff a purge started to, or `nil`. `Mappings.Backfill.run/1` refuses
+  a range whose `from` is `nil` or before it
+  (`{:error, {:range_purged, %{from:, purged_before:}}}`): purged time
+  cannot be backfilled, and `:at` and `:history` before the cutoff
+  return only what survived.
 - **A history read.** `SourceRecord.history(source, stream,
   external_id)` (the `:history` read action, with a code interface)
   returns every landed version of a record, sorted by `region`, then
@@ -136,7 +146,9 @@ listed under **Changed** with what a dependent has to do.
   and dropping a month deleted the current version of records first seen
   in it. A host that partitioned its table from `main` rebuilds the plain
   table its codegen snapshot describes, in a migration of its own. Every
-  host runs `mix ash.codegen` for the new index.
+  host runs `mix ash.codegen` for the new index. A test database migrated
+  from the removed partition migrations keeps its partitioned table
+  until it is dropped and recreated (`mix ecto.drop`, then migrate).
 - `Sync.run/1` refuses a run-wide `:region` outside the source's
   allowed regions (`ArgumentError`) instead of landing rows in a region
   the source does not declare.
