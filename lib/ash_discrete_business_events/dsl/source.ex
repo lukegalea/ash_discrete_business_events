@@ -11,14 +11,7 @@ defmodule AshDiscreteBusinessEvents.Dsl.Source do
   further regions a record may be admitted into), advisory rate budget,
   and the streams this source serves. Execution lives in the job
   templates (BIZEV-6/7).
-
-  A stream may declare its own `region_resolver`, which wins over the
-  source's (`region_resolver/2`). `regions` belong to the source alone:
-  a stream's resolver narrows its own answers, and admission checks
-  every answer against the source's list (`allowed_regions/1`).
   """
-
-  alias AshDiscreteBusinessEvents.Dsl.Source.Stream
 
   defstruct name: nil,
             adapter: nil,
@@ -44,20 +37,9 @@ defmodule AshDiscreteBusinessEvents.Dsl.Source do
         }
 
   @doc """
-  The region resolver that decides `stream`'s records: the stream's own
-  `region_resolver` when it declares one, otherwise the source's; `nil`
-  when neither does (every record lands in the source's `region`).
-  """
-  @spec region_resolver(t(), Stream.t()) :: {module(), atom(), [term()]} | nil
-  def region_resolver(%__MODULE__{region_resolver: resolver}, %Stream{region_resolver: nil}),
-    do: resolver
-
-  def region_resolver(%__MODULE__{}, %Stream{region_resolver: resolver}), do: resolver
-
-  @doc """
   The regions a record of this source may be admitted into: `region`
-  plus the declared `regions`. A stream's resolver narrows its own
-  answers; admission checks each against this list.
+  plus the declared `regions`. Admission checks the resolver's answer
+  against this list, and `Adapters.Sync` a run-wide `:region`.
   """
   @spec allowed_regions(t()) :: [atom()]
   def allowed_regions(%__MODULE__{region: region, regions: regions}),

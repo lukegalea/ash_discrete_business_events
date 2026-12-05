@@ -9,10 +9,9 @@ defmodule AshDiscreteBusinessEvents.Transformers.VerifyAdapters do
   `AshDiscreteBusinessEvents.Adapters.Adapter` callback fails the host's
   COMPILATION, not the first sync; a source declaring more than one
   `auth` strategy is rejected outright (the promotion of
-  `Info.auth_of/1`'s old compile warning); a source's `regions` that no
-  `region_resolver` can use are rejected (nothing could ever admit a
-  record into them): when neither the source nor any of its streams
-  declares a resolver.
+  `Info.auth_of/1`'s old compile warning); and a source declaring
+  further `regions` without a `region_resolver` is rejected (nothing
+  could ever admit a record into them).
 
   A stream declaring `merges true` (which implies `query_all`) needs an
   adapter that exports `merged_into/2`; a stream declaring an
@@ -87,17 +86,11 @@ defmodule AshDiscreteBusinessEvents.Transformers.VerifyAdapters do
     end
   end
 
-  # `regions` serve resolvers only: the source's, or any stream's.
-  defp region_problems(%{regions: [_ | _], region_resolver: nil} = source) do
-    if Enum.any?(source.streams, &(&1.region_resolver != nil)) do
-      []
-    else
-      [
-        "declares `regions` without a `region_resolver`: every record of a stream without " <>
-          "a resolver lands in its `region`; declare the resolver (on the source or on a " <>
-          "stream) or drop `regions`"
-      ]
-    end
+  defp region_problems(%{regions: [_ | _], region_resolver: nil}) do
+    [
+      "declares `regions` without a `region_resolver`: every record of a source without " <>
+        "a resolver lands in its `region`; declare the resolver or drop `regions`"
+    ]
   end
 
   defp region_problems(_source), do: []
