@@ -34,13 +34,22 @@ defmodule AshDiscreteBusinessEvents.Resources do
   `AshDiscreteBusinessEvents.SourceRecord`. The host declares the
   resource's base (`use Ash.Resource`, domain, data layer, `postgres`
   block with the table and repo) and the macro emits everything else,
-  including one custom index, `source_record_ended_versions_index`:
+  including one custom index, `<table>_ended_versions_index`:
   `(region, upper(valid_at))` over the versions whose period has ended,
   which serves `AshDiscreteBusinessEvents.Retention.purge_ended_before/3`.
-  Run `mix ash.codegen` after upgrading to get it into a migration. Its
-  name is fixed (AshPostgres needs an explicit name for an index on an
-  expression, and the macro cannot see the host's table name), and index
-  names are unique per schema: keep one SourceRecord table per schema.
+  Run `mix ash.codegen` after upgrading to get it into a migration. The
+  index is declared `concurrently: true`, so codegen writes it into a
+  migration of its own with `@disable_ddl_transaction true`: it is built
+  with `CREATE INDEX CONCURRENTLY` and does not block landing.
+
+  AshPostgres needs an explicit name for an index on an expression, and
+  the macro cannot read the `postgres` block written after it, so a table
+  other than `source_records` is named to the macro as well (as the
+  ledger's `table:`):
+
+      use AshDiscreteBusinessEvents.Resources, {:source_record, table: "raw_records"}
+
+  The resource does not compile when the two names differ.
 
   ## `:ledger`
 
@@ -118,9 +127,15 @@ defmodule AshDiscreteBusinessEvents.Resources do
 
   @ledger_required_opts [:repo, :table, :simulation_table]
 
+  @source_record_default_table "source_records"
+
   defmacro __using__(which)
 
-  defmacro __using__(:source_record) do
+  defmacro __using__(which)
+           when which == :source_record or
+                  (is_tuple(which) and tuple_size(which) == 2 and elem(which, 0) == :source_record) do
+    table = source_record_table!(which, __CALLER__)
+
     quote location: :keep do
       # ── Temporal raw layer (design §1.3, the ADR 0049 mandate) ──────────
       # "Append-only" is version-history-preserving: every landed
@@ -241,14 +256,19 @@ defmodule AshDiscreteBusinessEvents.Resources do
       # `region = $r AND NOT upper_inf(valid_at) AND upper(valid_at) < $c`.
       # This partial index serves that predicate and leaves out the
       # current (open-ended) version of every record. Declared here, so
-      # `mix ash.codegen` writes it into the host's migrations.
+      # `mix ash.codegen` writes it into the host's migrations; built
+      # concurrently, so that migration does not block landing.
       postgres do
         custom_indexes do
           index [:region, "upper(valid_at)"],
-            name: "source_record_ended_versions_index",
-            where: "NOT upper_inf(valid_at)"
+            name: unquote(table <> "_ended_versions_index"),
+            where: "NOT upper_inf(valid_at)",
+            concurrently: true
         end
       end
+
+      @persist {:bizev_source_record_table, unquote(table)}
+      @after_compile {AshDiscreteBusinessEvents.Resources, :__verify_source_record_table__}
 
       actions do
         read :read do
@@ -718,11 +738,51 @@ defmodule AshDiscreteBusinessEvents.Resources do
   end
 
   defmacro __using__(other) do
-    known = [":source_record", "{:ledger, opts}", ":mapping_version"]
+    known = [":source_record", "{:source_record, opts}", "{:ledger, opts}", ":mapping_version"]
 
     raise ArgumentError,
-          "use AshDiscreteBusinessEvents.Resources expects :source_record, {:ledger, opts} " <>
-            "or :mapping_version, got: #{inspect(other)} (known: #{inspect(known)})"
+          "use AshDiscreteBusinessEvents.Resources expects :source_record, " <>
+            "{:source_record, opts}, {:ledger, opts} or :mapping_version, " <>
+            "got: #{inspect(other)} (known: #{inspect(known)})"
+  end
+
+  # `:source_record` or `{:source_record, table: "..."}`: the table the
+  # ended-versions index is named after.
+  defp source_record_table!(:source_record, _caller), do: @source_record_default_table
+
+  defp source_record_table!({:source_record, opts}, caller) do
+    opts = Keyword.validate!(opts || [], table: @source_record_default_table)
+
+    case Macro.expand(opts[:table], caller) do
+      table when is_binary(table) and table != "" ->
+        table
+
+      other ->
+        raise ArgumentError,
+              "{:source_record, table: ...} takes the resource's table name as a string, " <>
+                "got: #{Macro.to_string(other)}"
+    end
+  end
+
+  @doc false
+  # After the SourceRecord compiles: the table named to the macro (which
+  # names the ended-versions index) must be the table the `postgres`
+  # block declares. A resource whose table is set at runtime (polymorphic)
+  # declares none, and is not checked.
+  @spec __verify_source_record_table__(Macro.Env.t(), binary()) :: :ok
+  def __verify_source_record_table__(env, _bytecode) do
+    named = Spark.Dsl.Extension.get_persisted(env.module, :bizev_source_record_table)
+
+    case AshPostgres.DataLayer.Info.table(env.module) do
+      table when table in [nil, named] ->
+        :ok
+
+      table ->
+        raise ArgumentError,
+              "#{inspect(env.module)} declares table #{inspect(table)}, but its ended-versions " <>
+                "index is named after #{inspect(named)}: use AshDiscreteBusinessEvents.Resources, " <>
+                "{:source_record, table: #{inspect(table)}}"
+    end
   end
 
   @twin_extensions [AshEvents.EventLog, AshDiscreteBusinessEvents.Ledger.Extension]

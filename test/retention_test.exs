@@ -5,7 +5,8 @@
 defmodule AshDiscreteBusinessEvents.RetentionTest do
   @moduledoc """
   Retention & GDPR for the raw layer (§9 risk 5): purging ended versions
-  in batches (never a current version; a tombstone first), erasure-as-event
+  in batches (never a current version, never with a future cutoff; a
+  tombstone first), the index's name, erasure-as-event
   (ledger tombstones, structural facts only), and the PII lint.
   Explicitly does NOT resolve ADR 0024 platform-wide.
   """
@@ -14,12 +15,7 @@ defmodule AshDiscreteBusinessEvents.RetentionTest do
 
   require Ash.Query
 
-  alias AshDiscreteBusinessEvents.Fixtures.{
-    Ledger,
-    Observations,
-    SourceRecord,
-    TenantSourceRecord
-  }
+  alias AshDiscreteBusinessEvents.Fixtures.{Ledger, Observations, SourceRecord}
 
   alias AshDiscreteBusinessEvents.Info
   alias AshDiscreteBusinessEvents.Retention
@@ -60,10 +56,16 @@ defmodule AshDiscreteBusinessEvents.RetentionTest do
     test "deletes the versions that ended before the cutoff and keeps the rest" do
       ids = seed!()
 
+      assert Retention.purged_before(SourceRecord, Ledger, :us) == nil
+
       assert {:ok, %{deleted: 3, batches: 1}} =
                Retention.purge_ended_before(SourceRecord, @cutoff, ledger: Ledger, region: :us)
 
       assert periods_of(ids) == expected_after_purge()
+
+      # The cutoff is readable back, in the purged region only.
+      assert Retention.purged_before(SourceRecord, Ledger, :us) == @cutoff
+      assert Retention.purged_before(SourceRecord, Ledger, :ca) == nil
 
       # The tombstone: structural facts only.
       assert [tombstone] = Ledger.by_subject!(:us, "source_records")
@@ -86,7 +88,7 @@ defmodule AshDiscreteBusinessEvents.RetentionTest do
       ids = seed!()
 
       assert {:ok, %{deleted: 3, batches: 3}} =
-               Retention.purge_ended_before([repo: Repo, table: "source_records"], @cutoff,
+               Retention.purge_ended_before(SourceRecord, @cutoff,
                  ledger: Ledger,
                  region: :us,
                  batch_size: 1
@@ -116,41 +118,6 @@ defmodule AshDiscreteBusinessEvents.RetentionTest do
       assert periods(ca) == [{~U[2020-01-01 00:00:00.000000Z], nil}]
     end
 
-    test "with attribute multitenancy, only the tenant's versions go" do
-      mine = Observations.external_id()
-      theirs = Observations.external_id()
-
-      for id <- [mine, theirs] do
-        land!(id, ~U[2019-01-01 00:00:00Z], "Qualification")
-        land!(id, ~U[2020-01-01 00:00:00Z], "Proposal")
-      end
-
-      # The fixture's tenant column is `residency_tag`, which admission
-      # ties to the region; a second tenant in the same region is written
-      # directly.
-      Repo.query!("UPDATE source_records SET residency_tag = 'us-east' WHERE external_id = $1", [
-        theirs
-      ])
-
-      assert {:error, :tenant_required} =
-               Retention.purge_ended_before(TenantSourceRecord, @cutoff,
-                 ledger: Ledger,
-                 region: :us
-               )
-
-      assert length(periods(mine)) == 2
-
-      assert {:ok, %{deleted: 1, batches: 1}} =
-               Retention.purge_ended_before(TenantSourceRecord, @cutoff,
-                 ledger: Ledger,
-                 region: :us,
-                 tenant: "us"
-               )
-
-      assert periods(mine) == [{~U[2020-01-01 00:00:00.000000Z], nil}]
-      assert length(periods(theirs)) == 2
-    end
-
     test "a refused tombstone deletes nothing" do
       id = Observations.external_id()
       land!(id, ~U[2019-01-01 00:00:00Z], "Qualification")
@@ -175,9 +142,6 @@ defmodule AshDiscreteBusinessEvents.RetentionTest do
       assert {:error, {:missing_option, :region}} =
                Retention.purge_ended_before(SourceRecord, @cutoff, ledger: Ledger)
 
-      assert {:error, {:missing_option, :table}} =
-               Retention.purge_ended_before([repo: Repo], @cutoff, ledger: Ledger, region: :us)
-
       assert_raise ArgumentError, ~r/batch_size/, fn ->
         Retention.purge_ended_before(SourceRecord, @cutoff,
           ledger: Ledger,
@@ -189,6 +153,23 @@ defmodule AshDiscreteBusinessEvents.RetentionTest do
       assert_raise ArgumentError, ~r/DateTime/, fn ->
         Retention.purge_ended_before(SourceRecord, ~D[2025-01-01], ledger: Ledger, region: :us)
       end
+    end
+
+    test "refuses a cutoff in the future and deletes nothing" do
+      id = Observations.external_id()
+      land!(id, ~U[2019-01-01 00:00:00Z], "Qualification")
+      land!(id, ~U[2020-01-01 00:00:00Z], "Proposal")
+
+      # A year ahead instead of a year back would take every ended version.
+      future = DateTime.add(DateTime.utc_now(), 365, :day)
+
+      assert_raise ArgumentError, ~r/must not be in the future/, fn ->
+        Retention.purge_ended_before(SourceRecord, future, ledger: Ledger, region: :us)
+      end
+
+      assert length(periods(id)) == 2
+      assert Ledger.by_subject!(:us, "source_records") == []
+      assert Retention.purged_before(SourceRecord, Ledger, :us) == nil
     end
 
     test "the ended-versions index serves the purge's predicate" do
@@ -212,8 +193,57 @@ defmodule AshDiscreteBusinessEvents.RetentionTest do
           ["us", ~U[2015-02-01 00:00:00Z]]
         )
 
-      assert plan |> List.flatten() |> Enum.join("\n") =~ "source_record_ended_versions_index"
+      assert plan |> List.flatten() |> Enum.join("\n") =~ "source_records_ended_versions_index"
     end
+  end
+
+  # ── the ended-versions index's name ────────────────────────────────────
+
+  describe "the ended-versions index" do
+    test "is named after the table the macro is given, and built concurrently" do
+      assert [index] = AshPostgres.DataLayer.Info.custom_indexes(SourceRecord)
+      assert index.name == "source_records_ended_versions_index"
+      assert index.concurrently
+
+      module =
+        compile_source_record!(RawRecord, {:source_record, table: "raw_records"}, "raw_records")
+
+      assert [%{name: "raw_records_ended_versions_index", concurrently: true}] =
+               AshPostgres.DataLayer.Info.custom_indexes(module)
+    end
+
+    test "a table other than the one named to the macro refuses to compile" do
+      assert_raise ArgumentError, ~r/source_record, table: "raw_records"/, fn ->
+        compile_source_record!(Mismatched, :source_record, "raw_records")
+      end
+    end
+  end
+
+  # A SourceRecord compiled at runtime (never migrated, in no domain). The
+  # protocol-consolidation warning a runtime-compiled resource prints is
+  # captured.
+  defp compile_source_record!(name, macro_arg, table) do
+    module = Module.concat(__MODULE__, name)
+
+    quoted =
+      quote do
+        defmodule unquote(module) do
+          use Ash.Resource,
+            data_layer: AshPostgres.DataLayer,
+            validate_domain_inclusion?: false
+
+          use AshDiscreteBusinessEvents.Resources, unquote(macro_arg)
+
+          postgres do
+            table unquote(table)
+            repo AshDiscreteBusinessEvents.Test.Repo
+            migrate? false
+          end
+        end
+      end
+
+    ExUnit.CaptureIO.capture_io(:stderr, fn -> Code.compile_quoted(quoted) end)
+    module
   end
 
   # ── erasure-as-event ───────────────────────────────────────────────────

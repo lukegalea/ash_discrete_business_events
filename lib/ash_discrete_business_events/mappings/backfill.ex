@@ -46,7 +46,8 @@ defmodule AshDiscreteBusinessEvents.Mappings.Backfill do
     * `:range` — `%{from: DateTime | nil, to: DateTime}`; `from` inclusive,
       `to` exclusive, over the observation instant (`fetched_at`). `to` is
       required: a run id that named an open range would name different
-      inputs each day.
+      inputs each day. `from` must not be before the region's latest
+      retention cutoff (see "Purged history").
     * `:event_attrs` — the static ledger columns the mapping cannot supply
       (`:subject_type`, `:actor_type`, `:actor_external_id`,
       `:actor_display`, `:subject_resource`, `:context`).
@@ -66,6 +67,18 @@ defmodule AshDiscreteBusinessEvents.Mappings.Backfill do
   nothing. Every event the run records carries `"remap_run_id"` in its
   provenance.
 
+  ## Purged history
+
+  `Retention.purge_ended_before/3` deletes the versions of a region that
+  ended before a cutoff, and the `:at` and `:history` reads before that
+  cutoff return only the versions that survived. A backfill over that
+  time would re-map what survived as if it were everything, so it is
+  refused: a range whose `from` is `nil` or earlier than the region's
+  latest `:"retention.versions_purged"` cutoff (`Retention.purged_before/3`)
+  returns `{:error, {:range_purged, %{from: from, purged_before: cutoff}}}`
+  before anything is read or emitted, dry-run included. Purged time cannot
+  be backfilled; start the range at the cutoff or later.
+
   ## Refusals
 
   A real run plans completely before it writes. If any landed row fails to
@@ -78,7 +91,7 @@ defmodule AshDiscreteBusinessEvents.Mappings.Backfill do
   prevent: the register each plans against is a read of the ledger.
   """
 
-  alias AshDiscreteBusinessEvents.{Info, Lineage, Mappings}
+  alias AshDiscreteBusinessEvents.{Info, Lineage, Mappings, Retention}
   alias AshDiscreteBusinessEvents.Ledger.Corrections
 
   @purpose :remap_backfill
@@ -104,6 +117,7 @@ defmodule AshDiscreteBusinessEvents.Mappings.Backfill do
   def run(opts) do
     with {:ok, ctx} <- context(opts),
          :ok <- authorize(ctx),
+         :ok <- unpurged(ctx),
          {:ok, plan} <- plan(ctx) do
       if ctx.dry_run?, do: {:ok, report(ctx, plan)}, else: apply_plan(ctx, plan)
     end
@@ -216,6 +230,20 @@ defmodule AshDiscreteBusinessEvents.Mappings.Backfill do
 
       true ->
         :ok
+    end
+  end
+
+  # ── purged history ────────────────────────────────────────────────────
+
+  defp unpurged(ctx) do
+    case Retention.purged_before(ctx.source_record, ctx.ledger, ctx.region) do
+      nil ->
+        :ok
+
+      cutoff ->
+        if is_nil(ctx.range.from) or DateTime.before?(ctx.range.from, cutoff),
+          do: {:error, {:range_purged, %{from: ctx.range.from, purged_before: cutoff}}},
+          else: :ok
     end
   end
 

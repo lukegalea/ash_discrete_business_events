@@ -151,7 +151,7 @@
   "custom_indexes": [
     {
       "all_tenants?": false,
-      "concurrently": false,
+      "concurrently": true,
       "error_fields": [
         "region"
       ],
@@ -168,7 +168,7 @@
       "include": null,
       "include_base_filter?": true,
       "message": null,
-      "name": "source_record_ended_versions_index",
+      "name": "source_records_ended_versions_index",
       "nulls_distinct": true,
       "prefix": null,
       "table": null,
@@ -179,7 +179,7 @@
   ],
   "custom_statements": [],
   "has_create_action": true,
-  "hash": "9F710B9395B5F5CB024758511F281DF673AE4DC1F08DE9E5E4AD8AF33B4F3746",
+  "hash": "C6A559C440DFDA131213E20964439F7588C3AC44B21DBB98078EB58F30EBE863",
   "identities": [
     {
       "all_tenants?": false,

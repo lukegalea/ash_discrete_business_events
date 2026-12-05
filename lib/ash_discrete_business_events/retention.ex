@@ -17,20 +17,22 @@ defmodule AshDiscreteBusinessEvents.Retention do
 
   `purge_ended_before/3` deletes the versions of one region whose period
   ended before a cutoff (`upper(valid_at) < cutoff`), in batches, each
-  batch in its own short transaction. It never deletes an open-ended
-  version, so the current version of every record stays however long
-  ago the record was first seen and however long it has gone unchanged.
-  A record whose last version was closed without a successor loses that
-  version only once its end is before the cutoff.
+  batch one short `DELETE`. The cutoff must be in the past. It never
+  deletes an open-ended version, so the current version of every record
+  stays however long ago the record was first seen and however long it
+  has gone unchanged. A record whose last version was closed without a
+  successor loses that version only once its end is before the cutoff.
 
-  Like `erase_subject/5`, it deletes with SQL through the resource's repo
-  (neither is an Ash action, so no policy runs): a tombstone,
-  `:"retention.versions_purged"`, is recorded first, then the rows are
-  deleted. Tenancy is applied by the function (see its `:tenant`
-  option). The `:source_record` resource macro declares the index the
-  predicate uses (`source_record_ended_versions_index`, on `region` and
-  `upper(valid_at)` where the period is bounded), so `mix ash.codegen`
-  writes it into the host's migrations.
+  It is an operator job, scoped to one region and spanning every tenant
+  of the table, as `erase_subject/5` spans tenants. Like erasure, it
+  deletes with SQL through the resource's repo (neither is an Ash
+  action, so no policy runs): a tombstone, `:"retention.versions_purged"`,
+  is recorded first, then the rows are deleted. The tombstone is written
+  before the first batch, so it means "a purge to this cutoff started",
+  not that it finished. The `:source_record` resource macro declares the
+  index the predicate uses (`<table>_ended_versions_index`, on `region`
+  and `upper(valid_at)` where the period is bounded), so
+  `mix ash.codegen` writes it into the host's migrations.
 
   The package owns no processes: the host schedules the purge. An Oban
   cron worker:
@@ -69,6 +71,17 @@ defmodule AshDiscreteBusinessEvents.Retention do
   *Retention* section has the full reasoning and what partitioning
   would need.
 
+  ## What a purge loses
+
+  Purged versions are gone, and reads show only what survived. The `:at`
+  read at an instant before the cutoff returns the versions alive then
+  that have not been purged, so a record whose version at that instant
+  was purged is missing from the answer; `:history` starts at the
+  record's oldest surviving version. `purged_before/3` reads the latest
+  cutoff a purge started to, and `Mappings.Backfill` refuses a range
+  that starts before it: a backfill cannot cover purged time. The ledger
+  is not touched; the events already derived from purged versions stay.
+
   ## Erasure-as-event
 
   `erase_subject/5` records the tombstone FIRST —
@@ -98,8 +111,6 @@ defmodule AshDiscreteBusinessEvents.Retention do
   history, it re-observes the present.
   """
 
-  @table_re ~r/\A[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)?\z/
-
   @default_batch_size 1000
 
   @doc "The raw table's name for a SourceRecord resource."
@@ -123,9 +134,15 @@ defmodule AshDiscreteBusinessEvents.Retention do
   deleted. Returns `{:ok, %{deleted: n, batches: b}}`, where `b` counts
   the batches that deleted at least one row.
 
-  `target` is a SourceRecord resource (its repo, table and schema are
-  read from it) or `[repo: MyApp.Repo, table: "source_records"]` (the
-  table may be schema-qualified, `"schema.table"`).
+  `source_record` is the SourceRecord resource; its repo, table and
+  schema are read from it. The purge is an operator job: it spans every
+  tenant of the table (as `erase_subject/5` does) and is scoped to one
+  region. With context (schema-per-tenant) multitenancy each tenant has
+  its own table; the purge deletes from the one the resource names (its
+  `schema`, else the connection's search path), not from each tenant's.
+
+  `cutoff` must not be in the future (`ArgumentError`): a cutoff a year
+  ahead instead of a year back would delete every superseded version.
 
   Options:
 
@@ -134,16 +151,10 @@ defmodule AshDiscreteBusinessEvents.Retention do
       deleted (retention is region-scoped, §6), and the tombstone is
       recorded in it.
     * `:batch_size` — rows per batch, a positive integer, default
-      #{@default_batch_size}. Each batch is one `DELETE` in its own
-      transaction, so locks are held briefly; batches run until one
-      deletes fewer rows than `:batch_size`. Call it outside a
-      transaction, or the batches commit together with it.
-    * `:tenant` — for a resource with attribute multitenancy: only that
-      tenant's versions are deleted. Required unless the resource's
-      multitenancy is `global?`, as for an Ash read (without it:
-      `{:error, :tenant_required}`). A resource with context
-      (schema) multitenancy is refused; pass
-      `[repo: ..., table: "<tenant schema>.<table>"]` instead.
+      #{@default_batch_size}. Each batch is one `DELETE` of at most
+      `:batch_size` rows, so locks are held briefly; batches run until
+      one deletes nothing. Call it outside a transaction, or the batches
+      commit together with it.
     * `:record_opts`, `:context`, `:residency_tag` — how the tombstone
       is recorded (see "Tombstones in a host's ledger").
 
@@ -151,30 +162,41 @@ defmodule AshDiscreteBusinessEvents.Retention do
   tombstone is recorded FIRST, carrying the table, the region and the
   cutoff (structural facts, never payloads); when there is nothing, no
   tombstone is recorded and nothing is deleted. A refused tombstone
-  raises and deletes nothing.
+  raises and deletes nothing. Because it is written before the first
+  batch, the tombstone means "a purge to this cutoff started", not that
+  it completed: a purge that stops part way leaves it, and running the
+  purge again deletes the rest. `purged_before/3` reads it back, and
+  `Mappings.Backfill` refuses a range that starts before it.
 
   Deletion is SQL through the repo, as for `erase_subject/5`: no Ash
   action and no policy runs, so call it from trusted code (a scheduled
   job), never on behalf of a user.
   """
-  @spec purge_ended_before(module() | keyword(), DateTime.t(), keyword()) ::
+  @spec purge_ended_before(module(), DateTime.t(), keyword()) ::
           {:ok, %{deleted: non_neg_integer(), batches: non_neg_integer()}}
-          | {:error, {:missing_option, atom()} | :tenant_required}
-  def purge_ended_before(target, %DateTime{} = cutoff, opts) when is_list(opts) do
+          | {:error, {:missing_option, atom()}}
+  def purge_ended_before(source_record, %DateTime{} = cutoff, opts)
+      when is_atom(source_record) and is_list(opts) do
+    past!(cutoff)
     batch_size = batch_size!(opts)
 
     with {:ok, ledger} <- fetch_opt(opts, :ledger),
          {:ok, region} <- fetch_opt(opts, :region),
-         :ok <- region!(region),
-         {:ok, scope} <- purge_scope(target, region, cutoff, opts) do
+         :ok <- region!(region) do
+      scope = %{
+        repo: repo(source_record),
+        table: qualified_table(source_record),
+        params: [to_string(region), cutoff]
+      }
+
       if ended_versions?(scope) do
         record_tombstone(
           ledger,
           region,
           :"retention.versions_purged",
-          scope.name,
+          table(source_record),
           %{
-            "table" => scope.name,
+            "table" => table(source_record),
             "region" => to_string(region),
             "ended_before" => DateTime.to_iso8601(cutoff)
           },
@@ -188,8 +210,15 @@ defmodule AshDiscreteBusinessEvents.Retention do
     end
   end
 
-  def purge_ended_before(_target, cutoff, opts) when is_list(opts) do
+  def purge_ended_before(_source_record, cutoff, opts) when is_list(opts) do
     raise ArgumentError, "the cutoff must be a DateTime, got: #{inspect(cutoff)}"
+  end
+
+  defp past!(cutoff) do
+    if DateTime.after?(cutoff, DateTime.utc_now()) do
+      raise ArgumentError,
+            "the cutoff must not be in the future, got: #{DateTime.to_iso8601(cutoff)}"
+    end
   end
 
   defp batch_size!(opts) do
@@ -208,119 +237,62 @@ defmodule AshDiscreteBusinessEvents.Retention do
     raise ArgumentError, ":region must be an atom, got: #{inspect(region)}"
   end
 
-  # The table, the repo, and the WHERE clause with its params that every
-  # statement of one purge shares: `$1` is the region, `$2` the cutoff,
-  # and `$3` the tenant column's value when there is one.
-  defp purge_scope(target, region, cutoff, opts) when is_list(target) do
-    if Keyword.has_key?(opts, :tenant) do
-      raise ArgumentError,
-            ":tenant needs a resource; with [repo:, table:] name the tenant's table instead"
-    end
-
-    with {:ok, repo} <- fetch_opt(target, :repo),
-         {:ok, table} <- fetch_opt(target, :table) do
-      parts = table_parts!(table)
-      {:ok, scope(repo, qualify(parts, parts.name), table, [to_string(region), cutoff], nil)}
-    end
-  end
-
-  defp purge_scope(resource, region, cutoff, opts) when is_atom(resource) do
-    parts = %{schema: AshPostgres.DataLayer.Info.schema(resource), name: table(resource)}
-
-    with {:ok, tenant} <- tenant_filter(resource, Keyword.get(opts, :tenant)) do
-      qualified = qualify(parts, parts.name)
-      {:ok, scope(repo(resource), qualified, parts.name, [to_string(region), cutoff], tenant)}
-    end
-  end
-
+  # `$1` is the region, `$2` the cutoff.
   @ended_where "region = $1 AND NOT upper_inf(valid_at) AND upper(valid_at) < $2"
-
-  defp scope(repo, qualified, name, params, nil) do
-    %{repo: repo, table: qualified, name: name, where: @ended_where, params: params}
-  end
-
-  defp scope(repo, qualified, name, params, {column, value}) do
-    %{
-      repo: repo,
-      table: qualified,
-      name: name,
-      where: @ended_where <> " AND #{quote_ident(column)} = $3",
-      params: params ++ [value]
-    }
-  end
-
-  # Mirrors Ash's attribute multitenancy for a read: the tenant goes
-  # through `Ash.ToTenant` and the resource's `parse_attribute`, and is
-  # required unless the multitenancy is `global?`. `{:ok, nil}` means no
-  # tenant column to filter on.
-  defp tenant_filter(resource, tenant) do
-    case Ash.Resource.Info.multitenancy_strategy(resource) do
-      nil ->
-        {:ok, nil}
-
-      :context ->
-        raise ArgumentError,
-              "#{inspect(resource)} uses context multitenancy; pass " <>
-                "[repo: ..., table: \"<tenant schema>.<table>\"] instead of the resource"
-
-      :attribute when is_nil(tenant) ->
-        if Ash.Resource.Info.multitenancy_global?(resource),
-          do: {:ok, nil},
-          else: {:error, :tenant_required}
-
-      :attribute ->
-        {:ok, tenant_column(resource, tenant)}
-    end
-  end
-
-  defp tenant_column(resource, tenant) do
-    name = Ash.Resource.Info.multitenancy_attribute(resource)
-    attribute = Ash.Resource.Info.attribute(resource, name)
-    {m, f, a} = Ash.Resource.Info.multitenancy_parse_attribute(resource)
-    value = apply(m, f, [Ash.ToTenant.to_tenant(tenant, resource) | a])
-
-    with {:ok, cast} <- Ash.Type.cast_input(attribute.type, value, attribute.constraints),
-         {:ok, dumped} <- Ash.Type.dump_to_native(attribute.type, cast, attribute.constraints) do
-      {to_string(attribute.source), dumped}
-    else
-      _ ->
-        raise ArgumentError,
-              "tenant #{inspect(tenant)} is not a valid #{inspect(name)} for #{inspect(resource)}"
-    end
-  end
 
   defp ended_versions?(scope) do
     %{rows: [[found?]]} =
       scope.repo.query!(
-        "SELECT EXISTS (SELECT 1 FROM #{scope.table} WHERE #{scope.where})",
+        "SELECT EXISTS (SELECT 1 FROM #{scope.table} WHERE #{@ended_where})",
         scope.params
       )
 
     found?
   end
 
-  # One DELETE per batch, each in its own transaction. The batch is
-  # picked by the scope's predicate (served by the ended-versions index)
-  # and deleted by primary key; rows another purge has locked are
-  # skipped, so two purges running at once split the work.
+  # One DELETE per batch: the batch is picked by the predicate (served by
+  # the ended-versions index) and deleted by primary key. The loop ends
+  # when a batch deletes nothing. It is bounded: the cutoff is in the
+  # past, and only a version that has already ended matches, so new rows
+  # match only when a landing closes a version before the cutoff (an
+  # observation dated before it).
   defp purge_batches(scope, batch_size, acc) do
     sql =
-      "WITH batch AS (SELECT id, valid_at FROM #{scope.table} WHERE #{scope.where} " <>
-        "LIMIT $#{length(scope.params) + 1} FOR UPDATE SKIP LOCKED) " <>
-        "DELETE FROM #{scope.table} AS t USING batch " <>
+      "DELETE FROM #{scope.table} AS t USING (SELECT id, valid_at FROM #{scope.table} " <>
+        "WHERE #{@ended_where} LIMIT $3) AS batch " <>
         "WHERE t.id = batch.id AND t.valid_at = batch.valid_at"
 
-    {:ok, %{num_rows: deleted}} =
-      scope.repo.transaction(fn -> scope.repo.query!(sql, scope.params ++ [batch_size]) end)
+    case scope.repo.query!(sql, scope.params ++ [batch_size]) do
+      %{num_rows: 0} ->
+        {:ok, acc}
 
-    acc =
-      if deleted > 0,
-        do: %{deleted: acc.deleted + deleted, batches: acc.batches + 1},
-        else: acc
+      %{num_rows: deleted} ->
+        purge_batches(scope, batch_size, %{
+          deleted: acc.deleted + deleted,
+          batches: acc.batches + 1
+        })
+    end
+  end
 
-    if deleted < batch_size,
-      do: {:ok, acc},
-      else: purge_batches(scope, batch_size, acc)
+  @doc """
+  The latest cutoff a purge of `source_record`'s table in `region` was
+  started to, read from `ledger`'s `:"retention.versions_purged"`
+  tombstones; `nil` when there was none. Versions that ended before it
+  may be gone, so the raw history before it is incomplete (see "What a
+  purge loses").
+
+  Read with SQL across the ledger's tenants, as the purge spans them.
+  """
+  @spec purged_before(module(), module(), atom()) :: DateTime.t() | nil
+  def purged_before(source_record, ledger, region) when is_atom(region) do
+    %{rows: [[cutoff]]} =
+      repo(ledger).query!(
+        "SELECT max((data->>'ended_before')::timestamptz) FROM #{qualified_table(ledger)} " <>
+          "WHERE region = $1 AND action = $2 AND subject_external_id = $3",
+        [to_string(region), "retention.versions_purged", table(source_record)]
+      )
+
+    cutoff
   end
 
   # ── erasure-as-event ──────────────────────────────────────────────────
@@ -352,7 +324,7 @@ defmodule AshDiscreteBusinessEvents.Retention do
 
     %{num_rows: deleted} =
       repo(source_record).query!(
-        "DELETE FROM #{table(source_record)} WHERE region = $1 AND external_id = $2",
+        "DELETE FROM #{qualified_table(source_record)} WHERE region = $1 AND external_id = $2",
         [to_string(region), subject_external_id]
       )
 
@@ -425,37 +397,16 @@ defmodule AshDiscreteBusinessEvents.Retention do
 
   # ── table names ───────────────────────────────────────────────────────
 
-  @doc false
-  # The validated parts of a table name: unqualified or `schema.table`,
-  # plain identifiers only (they end up in SQL, where a table name cannot
-  # be bound as a parameter).
-  @spec table_parts!(term()) :: %{schema: String.t() | nil, name: String.t()}
-  def table_parts!(table) when is_binary(table) do
-    if Regex.match?(@table_re, table) do
-      case String.split(table, ".") do
-        [name] -> %{schema: nil, name: name}
-        [schema, name] -> %{schema: schema, name: name}
-      end
-    else
-      raise ArgumentError,
-            "invalid table name #{inspect(table)}: expected an identifier matching " <>
-              "[A-Za-z_][A-Za-z0-9_]*, optionally schema-qualified"
+  # The resource's table, quoted, and schema-qualified when the resource
+  # names a schema: the one way this module names a table in SQL.
+  defp qualified_table(resource) do
+    case AshPostgres.DataLayer.Info.schema(resource) do
+      nil -> quote_ident(table(resource))
+      schema -> quote_ident(schema) <> "." <> quote_ident(table(resource))
     end
   end
 
-  def table_parts!(table) do
-    raise ArgumentError, "invalid table name #{inspect(table)}: expected a string"
-  end
-
-  @doc false
-  # `"schema"."relname"` / `"relname"`, quoted.
-  @spec qualify(%{schema: String.t() | nil, name: String.t()}, String.t()) :: String.t()
-  def qualify(%{schema: nil}, relname), do: quote_ident(relname)
-  def qualify(%{schema: schema}, relname), do: quote_ident(schema) <> "." <> quote_ident(relname)
-
-  @doc false
-  @spec quote_ident(String.t()) :: String.t()
-  def quote_ident(name), do: ~s("#{String.replace(name, ~s("), ~s(""))}")
+  defp quote_ident(name), do: ~s("#{String.replace(name, ~s("), ~s(""))}")
 
   defp fetch_opt(opts, key) do
     case Keyword.fetch(opts, key) do
