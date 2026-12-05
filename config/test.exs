@@ -29,6 +29,10 @@ config :ash_discrete_business_events, AshDiscreteBusinessEvents.Test.Repo,
 # ash_postgres` writes.
 config :ash, disable_async?: true
 
+# StrictTransport's `time_zone:` tests count LAST_N_DAYS in zones other
+# than UTC, which needs a time zone database (the `tz` test dependency).
+config :elixir, :time_zone_database, Tz.TimeZoneDatabase
+
 config :logger, level: :error
 
 # The projector engine's compile-time surface for THIS repo's own suite

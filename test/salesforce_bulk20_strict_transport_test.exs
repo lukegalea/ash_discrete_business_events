@@ -277,8 +277,73 @@ defmodule AshDiscreteBusinessEvents.SalesforceBulk20StrictTransportTest do
       assert selected("Amount = 100") == ["001C"]
       assert selected("CloseDate > 2026-02-01") == ["001C"]
       assert selected("CloseDate <= 2026-02-01") == ["001A", "001B"]
-      assert selected("SystemModstamp >= 2026-03-01T09:01:00+0000") == ["001B", "001C"]
+      assert selected("SystemModstamp >= 2026-03-01T09:01:00+00:00") == ["001B", "001C"]
       assert selected("SystemModstamp < 2026-03-01T10:01:00.000+01:00") == ["001A"]
+      assert selected("SystemModstamp < 2026-03-01T04:01:00Z") == []
+    end
+
+    test "a datetime literal's offset is Z or ±hh:mm, as SOQL documents" do
+      for where <- [
+            "SystemModstamp >= 2026-03-01T09:01:00+0000",
+            "SystemModstamp >= 2026-03-01T09:01:00",
+            "SystemModstamp >= 2026-03-01T09:01:00+00"
+          ] do
+        assert malformed(where) =~ "not a dateTime literal", where
+      end
+    end
+
+    test "strings compare case-insensitively, as SOQL compares them" do
+      stage_accounts([
+        row("001A", 0, %{"Name" => "apple"}),
+        row("001B", 1, %{"Name" => "Banana"}),
+        row("001C", 2, %{"Name" => "CHERRY"})
+      ])
+
+      assert selected("Name = 'APPLE'") == ["001A"]
+      assert selected("Name = 'banana'") == ["001B"]
+      assert selected("Name != 'cherry'") == ["001A", "001B"]
+      assert selected("Name < 'b'") == ["001A"]
+      assert selected("Name >= 'BANANA'") == ["001B", "001C"]
+      assert selected("IsDeleted = FALSE") == ["001A", "001B", "001C"]
+    end
+
+    test "SOQL's string escapes become their characters" do
+      stage_accounts([
+        row("001A", 0, %{"Name" => "line\nbreak"}),
+        row("001B", 1, %{"Name" => "tab\there"}),
+        row("001C", 2, %{"Name" => ~S(say "hi")}),
+        row("001D", 3, %{"Name" => ~S(back\slash)}),
+        row("001E", 4, %{"Name" => "it's"}),
+        row("001F", 5, %{"Name" => "café"}),
+        row("001G", 6, %{"Name" => "cr\rff\fbs\b"})
+      ])
+
+      for {where, expected} <- [
+            {~S"Name = 'line\nbreak'", ["001A"]},
+            {~S"Name = 'line\Nbreak'", ["001A"]},
+            {~S"Name = 'tab\there'", ["001B"]},
+            {~S(Name = 'say \"hi\"'), ["001C"]},
+            {~S"Name = 'back\\slash'", ["001D"]},
+            {~S"Name = 'it\'s'", ["001E"]},
+            {~S"Name = 'caf\u00e9'", ["001F"]},
+            {~S"Name = 'cr\rff\fbs\b'", ["001G"]},
+            {~S"Name = 'CR\RFF\FBS\B'", ["001G"]}
+          ] do
+        assert selected(where) == expected, where
+      end
+    end
+
+    test "any other escape is refused, as SOQL refuses it" do
+      for {where, sequence} <- [
+            {~S"Name = 'a\qb'", ~S"\q"},
+            {~S"Name = 'a\_b'", ~S"\_"},
+            {~S"Name = 'a\%b'", ~S"\%"},
+            {~S"Name = 'a\U00e9'", ~S"\U"},
+            {~S"Name = 'a\u00'", ~S"\u00"},
+            {~S"Name = 'a\uD800'", ~S"\uD800"}
+          ] do
+        assert malformed(where) =~ "Illegal character sequence '#{sequence}'", where
+      end
     end
 
     test "combines with the cursor condition" do
@@ -390,6 +455,103 @@ defmodule AshDiscreteBusinessEvents.SalesforceBulk20StrictTransportTest do
     end
   end
 
+  describe "field types" do
+    defp mismatch(field, type, quotes \\ "should not be") do
+      "value of filter criterion for field '#{field}' must be of type #{type} and " <>
+        "#{quotes} enclosed in quotes"
+    end
+
+    defp typed_rows do
+      [
+        row("001A", 0, %{
+          "CreatedDate" => "2026-03-01T09:00:00.000Z",
+          "CloseDate" => "2026-03-01",
+          "IsClosed" => "false",
+          "Due" => "2026-03-01"
+        }),
+        row("001B", 1, %{
+          "CreatedDate" => "2026-03-02T09:00:00.000+0000",
+          "CloseDate" => "2026-03-02",
+          "IsClosed" => "true",
+          "Due" => "2026-03-02T10:00:00.000Z"
+        })
+      ]
+    end
+
+    test "declared with field_types:, a literal of another type is refused with Salesforce's message" do
+      stage_accounts(typed_rows(),
+        today: ~D[2026-03-02],
+        field_types: %{
+          "Account" => %{
+            "CreatedDate" => :datetime,
+            "CloseDate" => :date,
+            "Amount" => :number,
+            "IsClosed" => :boolean,
+            "Name" => :string
+          }
+        }
+      )
+
+      for {where, message} <- [
+            {"CreatedDate > 2026-03-01", mismatch("CreatedDate", "dateTime")},
+            {"CreatedDate > '2026-03-01T00:00:00Z'", mismatch("CreatedDate", "dateTime")},
+            {"CloseDate = 2026-03-01T00:00:00Z", mismatch("CloseDate", "date")},
+            {"Amount = '100'", mismatch("Amount", "double")},
+            {"IsClosed = 'true'", mismatch("IsClosed", "boolean")},
+            {"Name = 5", mismatch("Name", "string", "should be")}
+          ] do
+        assert malformed(where) == message, where
+      end
+
+      for {where, expected} <- [
+            {"CreatedDate > 2026-03-01T12:00:00Z", ["001B"]},
+            {"CreatedDate = LAST_N_DAYS:0", ["001B"]},
+            {"CloseDate = 2026-03-01", ["001A"]},
+            {"CloseDate = LAST_N_DAYS:1", ["001A", "001B"]},
+            {"Amount = 100", ["001A", "001B"]},
+            {"IsClosed = true", ["001B"]},
+            {"Name = 'account 001a'", ["001A"]},
+            {"Amount = null", []}
+          ] do
+        assert selected(where) == expected, where
+      end
+    end
+
+    test "without field_types:, a field whose values are all datetimes or all dates is typed" do
+      stage_accounts(typed_rows())
+
+      assert malformed("CreatedDate > 2026-01-01") == mismatch("CreatedDate", "dateTime")
+      assert malformed("CloseDate > 2026-01-01T00:00:00Z") == mismatch("CloseDate", "date")
+
+      assert selected("CreatedDate > 2026-03-01T12:00:00Z") == ["001B"]
+      assert selected("CloseDate > 2026-03-01") == ["001B"]
+
+      # Numbers and booleans are never inferred: a text field can hold them.
+      assert selected("Amount = '100'") == ["001A", "001B"]
+      assert selected("IsClosed = 'TRUE'") == ["001B"]
+
+      # Values of mixed shape are not typed: a date compares with the date part.
+      assert selected("Due = 2026-03-02") == ["001B"]
+    end
+
+    test "a declared type wins over the rows" do
+      stage_accounts(typed_rows(), field_types: %{"Account" => %{"CloseDate" => :string}})
+
+      assert selected("CloseDate = '2026-03-02'") == ["001B"]
+      assert malformed("CloseDate = 2026-03-02") == mismatch("CloseDate", "string", "should be")
+    end
+
+    test "an unknown type, or an object nothing is staged under, raises" do
+      assert_raise ArgumentError, ~r/`field_types:` Account.Name is :text/, fn ->
+        stage_accounts(typed_rows(), field_types: %{"Account" => %{"Name" => :text}})
+      end
+
+      assert_raise ArgumentError, ~r/`field_types:` names objects nothing is staged/, fn ->
+        stage_accounts(typed_rows(), field_types: %{"Contact" => %{"Name" => :string}})
+      end
+    end
+  end
+
   describe "LAST_N_DAYS" do
     # Window for `today: 2026-03-10` and n = 3: 2026-03-07T00:00:00Z
     # through the end of 2026-03-10.
@@ -465,11 +627,42 @@ defmodule AshDiscreteBusinessEvents.SalesforceBulk20StrictTransportTest do
       assert malformed("(Name = 'x' OR CreatedDate = LAST_N_DAYS:0)") =~ "today:"
     end
 
-    test "only = takes it" do
-      stage_created([{"001A", "2026-03-10"}])
+    test "<, <=, > and >= compare with the range's ends; != is refused" do
+      stage_created([
+        {"001A", "2026-03-06"},
+        {"001B", "2026-03-07"},
+        {"001C", "2026-03-10"},
+        {"001D", "2026-03-11"}
+      ])
 
-      for where <- ["CreatedDate > LAST_N_DAYS:3", "CreatedDate != LAST_N_DAYS:3"] do
-        assert malformed(where) =~ "unknown condition"
+      # The range for n = 3 is 2026-03-07 through 2026-03-10.
+      assert selected("CreatedDate = LAST_N_DAYS:3") == ["001B", "001C"]
+      assert selected("CreatedDate < LAST_N_DAYS:3") == ["001A"]
+      assert selected("CreatedDate > LAST_N_DAYS:3") == ["001D"]
+      assert selected("CreatedDate <= LAST_N_DAYS:3") == ["001A", "001B", "001C"]
+      assert selected("CreatedDate >= LAST_N_DAYS:3") == ["001B", "001C", "001D"]
+
+      assert malformed("CreatedDate != LAST_N_DAYS:3") =~ "unknown condition"
+    end
+
+    test "days are counted in the staged time zone, UTC by default" do
+      rows = [
+        # 2026-03-06 22:00 in Toronto (EST, UTC-5)
+        {"001A", "2026-03-07T03:00:00.000Z"},
+        # 2026-03-10 23:00 in Toronto (EDT, UTC-4)
+        {"001B", "2026-03-11T03:00:00.000Z"}
+      ]
+
+      stage_created(rows)
+      assert selected("CreatedDate = LAST_N_DAYS:3") == ["001A"]
+
+      stage_created(rows, today: @today, time_zone: "America/Toronto")
+      assert selected("CreatedDate = LAST_N_DAYS:3") == ["001B"]
+    end
+
+    test "an unknown time zone is refused when staged" do
+      assert_raise ArgumentError, ~r/`time_zone:` "Mars\/Olympus"/, fn ->
+        stage_accounts([], time_zone: "Mars/Olympus")
       end
     end
 

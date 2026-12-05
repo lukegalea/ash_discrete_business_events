@@ -91,7 +91,12 @@ defmodule AshDiscreteBusinessEvents.MixProject do
       # blocks govern macro-generated actions), and compiling policies
       # needs a SAT solver. Hosts with policies bring their own; the
       # suite uses the pure-Elixir one, test-only, no NIF.
-      {:simple_sat, "~> 0.1", only: :test, runtime: false}
+      {:simple_sat, "~> 0.1", only: :test, runtime: false},
+
+      # A time zone database for the StrictTransport `time_zone:` tests
+      # (LAST_N_DAYS counted in a zone other than UTC). Test-only: the
+      # package reads whatever database the host configures.
+      {:tz, "~> 0.28", only: :test}
     ]
   end
 
