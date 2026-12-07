@@ -55,6 +55,11 @@ platform through.
   resources are resource macros (`use AshDiscreteBusinessEvents.Resources,
   :source_record` / `{:ledger, opts}`) so hosts instantiate them on their
   own base and their policies apply natively (§1.1).
+- To ask which macro built a resource, call
+  `AshDiscreteBusinessEvents.Info.resource_kind/1`: it returns `:source_record`,
+  `:ledger` or `:mapping_version`, or `nil` for a resource not built by a
+  macro, a module that is not a resource, or one that is not compiled. It
+  never raises. Do not keep a separate list of modules.
 - **Never emit per-row lineage.** Lineage is at job granularity — the sync
   run or webhook batch is the unit (§3). The run-id derivation is
   exported and shared by construction, and the leak rule (no actor,
