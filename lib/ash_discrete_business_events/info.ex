@@ -116,4 +116,33 @@ defmodule AshDiscreteBusinessEvents.Info do
   """
   @spec mapping_source(Dsl.Mapping.t()) :: {atom(), atom()} | nil
   def mapping_source(%Dsl.Mapping{source: source}), do: source
+
+  @doc """
+  The kind of the `AshDiscreteBusinessEvents.Resources` macro that built
+  `resource`: `:source_record` (for both `:source_record` and
+  `{:source_record, opts}`), `:ledger` or `:mapping_version`.
+
+  The `:ledger` macro also emits a simulation twin module; it is built by
+  the same macro and answers `:ledger` too.
+
+  Returns only the kind atom, never the macro's options. Returns `nil` for a
+  resource not built by one of these macros, a module that is not a resource,
+  a module that is not compiled, and anything that is not a module. It never
+  raises.
+
+      iex> AshDiscreteBusinessEvents.Info.resource_kind(String)
+      nil
+
+      iex> AshDiscreteBusinessEvents.Info.resource_kind(:not_a_compiled_module)
+      nil
+  """
+  @spec resource_kind(term()) :: :source_record | :ledger | :mapping_version | nil
+  def resource_kind(resource) when is_atom(resource) and not is_nil(resource) do
+    if Code.ensure_loaded?(resource) and
+         function_exported?(resource, :__ash_business_events_kind__, 0) do
+      resource.__ash_business_events_kind__()
+    end
+  end
+
+  def resource_kind(_other), do: nil
 end

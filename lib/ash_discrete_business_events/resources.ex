@@ -20,6 +20,11 @@ defmodule AshDiscreteBusinessEvents.Resources do
         use AshDiscreteBusinessEvents.Resources, :source_record
       end
 
+  Each macro defines `__ash_business_events_kind__/0` on the resource,
+  returning its kind atom (`:source_record`, `:ledger` or
+  `:mapping_version`); read it with
+  `AshDiscreteBusinessEvents.Info.resource_kind/1`.
+
   **Resource macros, not concrete modules** — the single most important
   packaging lesson from ash_compliance, and load-bearing here (§1.1):
   Spark builds policies at the *package's* compile time, so concrete
@@ -137,6 +142,9 @@ defmodule AshDiscreteBusinessEvents.Resources do
     table = source_record_table!(which, __CALLER__)
 
     quote location: :keep do
+      @doc false
+      def __ash_business_events_kind__, do: :source_record
+
       # ── Temporal raw layer (design §1.3, the ADR 0049 mandate) ──────────
       # "Append-only" is version-history-preserving: every landed
       # observation is a period; changed content SPLITS the period at the
@@ -536,6 +544,9 @@ defmodule AshDiscreteBusinessEvents.Resources do
 
     host_quote =
       quote location: :keep do
+        @doc false
+        def __ash_business_events_kind__, do: :ledger
+
         unquote(event_log_section)
 
         # The ledger's builder transformer reads everything from here.
@@ -568,6 +579,9 @@ defmodule AshDiscreteBusinessEvents.Resources do
 
         unquote(twin_use)
 
+        @doc false
+        def __ash_business_events_kind__, do: :ledger
+
         AshDiscreteBusinessEvents.Resources.__verify_twin_extensions__!(__MODULE__)
 
         unquote(event_log_section)
@@ -586,6 +600,9 @@ defmodule AshDiscreteBusinessEvents.Resources do
 
   defmacro __using__(:mapping_version) do
     quote location: :keep do
+      @doc false
+      def __ash_business_events_kind__, do: :mapping_version
+
       # ── Versioned mapping artifacts (§5.3, the snapshot lifecycle) ──────
       # One row per compiled mapping declaration, content-addressed: the
       # hash IS the identity (declared operators in DECLARATION ORDER are

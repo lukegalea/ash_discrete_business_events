@@ -38,6 +38,13 @@ listed under **Changed** with what a dependent has to do.
 
 ### Added
 
+- `AshDiscreteBusinessEvents.Info.resource_kind/1`: which
+  `AshDiscreteBusinessEvents.Resources` macro built a resource, returned as
+  the kind atom (`:source_record`, `:ledger` or `:mapping_version`), or `nil`
+  for a resource not built by a macro, a module that is not a resource or not
+  compiled, and anything that is not a module. Each macro defines
+  `__ash_business_events_kind__/0` on the resource it builds; the ledger's
+  simulation twin answers `:ledger`. (#33)
 - **`initial_window` on a stream**: a condition (for Bulk 2.0 SOQL, such
   as `"CreatedDate = LAST_N_DAYS:730"`) ANDed into the query only during
   the first sync, while the stream has no cursor position, across that
