@@ -131,8 +131,8 @@ defmodule AshDiscreteBusinessEvents.LedgerRowContractTest do
   }
 
   describe "the §1.4 column set" do
-    # Amended in BIZEV-13: :process_ref — design §5.2 (the BPMN trigger
-    # bridge reserves the process correlation slot on the ledger row).
+    # Amended in BIZEV-13: :process_ref — design §5.2 (the process
+    # correlation slot on the ledger row).
     test "the frozen columns are exactly the design's table" do
       assert Map.keys(columns()) |> Enum.sort() == [
                :actor_display,
