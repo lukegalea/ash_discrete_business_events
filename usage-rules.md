@@ -17,7 +17,7 @@ twin (BIZEV-4, BIZEV-10), mappings-as-data with per-row provenance
 (BIZEV-5), job-granular lineage (BIZEV-6), the Salesforce Bulk 2.0
 adapter and fixture corpus (BIZEV-7), temporal projections over the
 ledger (BIZEV-8), corrections as superseding events (BIZEV-9), raw-layer
-retention and erasure (BIZEV-12) and the BPMN trigger bridge (BIZEV-13)
+retention and erasure (BIZEV-12) and the `process_ref` pointer (BIZEV-13)
 — the land → map → ledger boundary external SaaS history enters the
 platform through.
 
@@ -349,15 +349,11 @@ platform through.
   whose erasure is its own builds the same tombstone with
   `Retention.tombstone/5` and records it through its ledger's `record`.
 
-## The BPMN trigger bridge (BIZEV-13)
+## Reacting to ledger events (BIZEV-13)
 
-- Wire a handler with `config :ash_discrete_business_events,
-  :trigger_handler, MyHandler` implementing
-  `Triggers.Handler.nudge/1`. It receives the ledger row; the event kind
-  is in `action`.
-- Nudges are best-effort; run `Triggers.sweep/3` periodically for
-  completeness. Delivery is at-least-once, so handlers must be
-  idempotent. Simulated rows never nudge.
+- React to ledger events by reading `:feed` with a cursor (an
+  `AshBpmn.EventSource` adapter over the ledger's `:feed` read). Do not add
+  listeners to the ledger.
 - Process correlation rides the row's `process_ref`, set from the
   mapping's `process_key` (a payload path) or by the caller.
 
@@ -471,7 +467,7 @@ content-hashed `MappingVersion` artifacts (draft → validate → activate),
 the pure apply path, and the classifier seam; BIZEV-6 lineage; BIZEV-7
 the Salesforce vertical and fixture corpus; BIZEV-8 projections;
 BIZEV-9 corrections; BIZEV-10 the simulation twin's isolation contract;
-BIZEV-12 retention and erasure; BIZEV-13 the BPMN trigger bridge. The
+BIZEV-12 retention and erasure; BIZEV-13 the `process_ref` pointer. The
 README's "Status" table is the slice list. The row shapes are pinned
 by the fixture-pinned contract tests in `test/` — amending them requires
 amending those tests and citing the design section that motivates the

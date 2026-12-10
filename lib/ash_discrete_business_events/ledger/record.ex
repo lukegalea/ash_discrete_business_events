@@ -49,16 +49,6 @@ defmodule AshDiscreteBusinessEvents.Ledger.Record do
 
       _ ->
         append(resource, args, opts)
-        |> case do
-          {:ok, record} = ok ->
-            # The BPMN trigger bridge (§5.2): nudge on append — best-effort,
-            # after the fact; the sweep makes dispatch complete.
-            AshDiscreteBusinessEvents.Triggers.after_append(record)
-            ok
-
-          other ->
-            other
-        end
     end
   end
 
