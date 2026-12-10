@@ -103,7 +103,7 @@ end
 | **BIZEV-9** | Corrections & late-arrival semantics |
 | **BIZEV-10** | Simulation twin (closes SIM-NAMESPACE-ISOLATION) |
 | **BIZEV-12** | Retention & GDPR: batched purge of ended versions, erasure-as-event, PII lint |
-| **BIZEV-13** | The BPMN trigger bridge: nudge-on-append + sweep, `process_ref` |
+| **BIZEV-13** | `process_ref` correlation pointer |
 
 All of the slices above are on `main`. Demos follow [the honest demo
 path](#the-honest-demo-path-8): external history shown in a demo comes from
@@ -1060,45 +1060,12 @@ copy under a digest's name would be plaintext that looks like a
 pseudonym. Not a PII oracle — it catches the obvious,
 cheaply, at compile time.
 
-## The BPMN trigger bridge (BIZEV-13, §5.2)
+## Process context as data (BIZEV-13, §5.2)
 
-ADR 0030's EventSource adapter pattern, with the audit trigger's division
-of labor — **nudge on append + sweep for completeness**:
-
-- **Nudge on append, best-effort**: after a fresh ledger append commits,
-  the configured handler's `nudge/1` receives the full ledger row (the
-  event kind in `action`, subject/correlation keys, `process_ref`, provenance,
-  data). A failure is logged and swallowed — the record stands, the
-  sweep recovers. Simulated rows never nudge (the twin stays out of the
-  real machinery); delivery-collapsed retries don't re-nudge.
-- **Sweep for completeness**: `Triggers.sweep/3` walks the region's
-  commit-order feed from the handler's dispatch cursor (an engine
-  checkpoint, keyed `triggers:<handler>.<region>`), nudging every event
-  and advancing per event. At-least-once: a failed nudge stops the
-  sweep at that event — the cursor stands, the next sweep retries.
-  Handlers must be idempotent on the BPMN side (dispatch correlates by
-  subject/process_ref).
-
-**No ash_bpmn dependency**: hosts wire the adapter —
-
-```elixir
-config :ash_discrete_business_events, :trigger_handler, MyApp.Bpmn.EventSource
-
-defmodule MyApp.Bpmn.EventSource do
-  @behaviour AshDiscreteBusinessEvents.Triggers.Handler
-  # the ledger row carries the event kind in `action` (an atom)
-  def nudge(event), do: MyApp.Bpmn.Runtime.dispatch(event.action, event)
-end
-
-# the completeness sweep (the host's periodic job):
-AshDiscreteBusinessEvents.Triggers.sweep(MyApp.Platform.Ledger, :us)
-```
-
-**Process context as data (§5.2's slots)**: the ledger row carries an
-optional `process_ref` — the BPMN-side correlation pointer for
-process-relevant events — set by the mapping's `process_key` (a payload
-path; the value lands on the canonical output as `:process_ref` and on
-the ledger row) or by the caller. Process context beyond the pointer
+The ledger row carries an optional `process_ref` — the BPMN-side
+correlation pointer for process-relevant events — set by the mapping's
+`process_key` (a payload path; the value lands on the canonical output
+as `:process_ref` and on the ledger row) or by the caller. Process context beyond the pointer
 lands in the row's existing `context` map, as data.
 
 ## The honest demo path (§8)

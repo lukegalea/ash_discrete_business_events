@@ -141,6 +141,13 @@ listed under **Changed** with what a dependent has to do.
 
 ### Changed — what dependents must know
 
+- **Removed the BPMN trigger bridge.** Gone: `AshDiscreteBusinessEvents.Triggers`,
+  `Triggers.Handler`, `Triggers.sweep/3` and the `:trigger_handler` config
+  key. Nothing in the package called a handler except the ledger append
+  hook, so a ledger append returns the same row as before and nothing else
+  changes. To act on ledger events, read the ledger's `:feed` action with a
+  cursor (an `AshBpmn.EventSource` adapter does this). `process_ref` is
+  unchanged.
 - **The raw table is no longer partitioned** (the partitioning was never
   released: no tag contains it). Removed: `Retention.Migration` and its
   partition SQL, `Retention.ensure_partitions!/3`,
