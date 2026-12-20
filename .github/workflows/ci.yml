@@ -143,3 +143,19 @@ jobs:
       - run: mix hex.audit
       - run: mix escript.install --force hex mix_audit
       - run: ~/.mix/escripts/mix_audit
+
+  # One issue while this workflow is red on the default branch or a tag; the
+  # next green run closes it. Jobs skipped because the route deduped the tree
+  # count as green. Not a required check.
+  main-red:
+    name: main red issue
+    needs: [route, test, compile-test, format, credo, reuse, audit]
+    if: ${{ !cancelled() && github.event_name != 'pull_request' }}
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+      actions: read
+    steps:
+      - uses: lukegalea/ci-kit/main-red-issue@v1
+        with:
+          failed: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}
