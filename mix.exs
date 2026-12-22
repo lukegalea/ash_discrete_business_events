@@ -47,6 +47,8 @@ defmodule AshDiscreteBusinessEvents.MixProject do
 
   defp deps do
     [
+      # Test-only: the static checks behind test/serial_files_guard_test.exs.
+      {:scoped_env, github: "lukegalea/scoped_env", tag: "v0.1.0", only: :test, runtime: false},
       # Core: the Spark DSL substrate, the resources later slices ship and
       # their Postgres data layer. ash ~> 3.34 is the family floor (bumped
       # for EEF-CVE-2026-101028); ash_postgres >= 2.14.3 carries the
