@@ -7,10 +7,8 @@ defmodule AshDiscreteBusinessEvents.MixProject do
 
   @version "0.1.0"
   @description """
-  The canonical discrete business-event ledger for Ash: SourceRecord raw
-  landing with temporal version history, a dedicated chained event ledger
-  with commit-order sequences, and mappings-as-data — the land → map →
-  ledger boundary external SaaS history enters the platform through.
+  Keep the history of records from other systems, map them with versioned rules, and record them as events in an
+  append-only, hash-chained ledger on Ash and Postgres.
   """
 
   def project do

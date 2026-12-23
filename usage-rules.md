@@ -109,8 +109,8 @@ platform through.
   constraint's row locks (the ash:testing deadlock rule).
 - The raw table is a plain table that `mix ash.codegen` creates and
   changes from the resource. Never partition it (it would break the
-  temporal primary key and the identity exclusion; see the README's
-  *Retention & GDPR*), and never hand-write its migrations.
+  temporal primary key and the identity exclusion; see
+  [Retention and erasure](docs/guides/retention.md)), and never hand-write its migrations.
 
 ## Working with the ledger (BIZEV-4)
 
@@ -467,8 +467,8 @@ content-hashed `MappingVersion` artifacts (draft → validate → activate),
 the pure apply path, and the classifier seam; BIZEV-6 lineage; BIZEV-7
 the Salesforce vertical and fixture corpus; BIZEV-8 projections;
 BIZEV-9 corrections; BIZEV-10 the simulation twin's isolation contract;
-BIZEV-12 retention and erasure; BIZEV-13 the `process_ref` pointer. The
-README's "Status" table is the slice list. The row shapes are pinned
+BIZEV-12 retention and erasure; BIZEV-13 the `process_ref` pointer.
+The row shapes are pinned
 by the fixture-pinned contract tests in `test/` — amending them requires
 amending those tests and citing the design section that motivates the
 amendment.
