@@ -45,7 +45,7 @@
       "evidence": "lib/ash_discrete_business_events/resources.ex"
     },
     {
-      "name": "`AshDiscreteBusinessEvents.Mappings`",
+      "name": "`AshDiscreteBusinessEvents.Mappings`, `Mappings.Compiler`, `Mappings.Backfill`",
       "kind": "publish, activate, apply and backfill a mapping",
       "evidence": "lib/ash_discrete_business_events/mappings.ex"
     },

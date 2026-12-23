@@ -70,7 +70,7 @@ Not yet on Hex. As git dependencies:
 def deps do
   [
     {:ash_discrete_business_events, github: "lukegalea/ash_discrete_business_events"},
-    # The package needs this fork. An override only counts in your app's own mix.exs.
+    # The package needs this fork. Declared here, it also wins over packages that ask for the Hex release.
     {:ash_events, github: "lukegalea/ash_events", branch: "main-no-rollback", override: true}
   ]
 end
@@ -78,6 +78,9 @@ end
 
 It needs Elixir `~> 1.20`, ash `~> 3.39`, ash_postgres `~> 2.14` and PostgreSQL 18. It also brings in
 `ash_events_projections` and `ash_open_lineage` as git dependencies.
+
+`ash_open_lineage` brings `scoped_env` at tag `v0.1.0`. If another package in your app asks for a different tag
+(`ash_a2ui` and `ash_agent` do), declare `scoped_env` yourself with `override: true`.
 
 ## Works with
 
@@ -100,7 +103,7 @@ It needs Elixir `~> 1.20`, ash `~> 3.39`, ash_postgres `~> 2.14` and PostgreSQL 
 |---|---|
 | [`use AshDiscreteBusinessEvents`](lib/ash_discrete_business_events/extension.ex) | DSL: sources, streams and mappings |
 | [`AshDiscreteBusinessEvents.Resources`](lib/ash_discrete_business_events/resources.ex) | resource macros: source record, ledger, mapping version |
-| [`AshDiscreteBusinessEvents.Mappings`](lib/ash_discrete_business_events/mappings.ex) | publish, activate, apply and backfill a mapping |
+| [`AshDiscreteBusinessEvents.Mappings`, `Mappings.Compiler`, `Mappings.Backfill`](lib/ash_discrete_business_events/mappings.ex) | publish, activate, apply and backfill a mapping |
 | [`Adapters.Adapter`, `Adapters.SalesforceBulk20`](lib/ash_discrete_business_events/adapters/adapter.ex) | source adapter behaviour and the Salesforce one |
 | [`AshDiscreteBusinessEvents.Projections`](lib/ash_discrete_business_events/projections.ex) | projectors over the ledger |
 | [`AshDiscreteBusinessEvents.Retention`](lib/ash_discrete_business_events/retention.ex) | purge old raw versions, erase a subject |
