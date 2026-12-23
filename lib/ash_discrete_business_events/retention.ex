@@ -67,8 +67,8 @@ defmodule AshDiscreteBusinessEvents.Retention do
 
   The table is not partitioned: a table partitioned by `fetched_at`
   needs `fetched_at` in its primary key and identity, which then no
-  longer keep two versions of one record from overlapping. The README's
-  *Retention* section has the full reasoning and what partitioning
+  longer keep two versions of one record from overlapping.
+  `docs/guides/retention.md` has the full reasoning and what partitioning
   would need.
 
   ## What a purge loses

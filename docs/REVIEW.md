@@ -132,8 +132,8 @@ erasure-as-event tombstones (§9.5). Reject retention features that
 silently delete, that purge without an event, or that can delete a
 record's current version (dropping time partitions does), and keep
 purged time visible as lost (a backfill refuses a range before the
-latest purge cutoff). The raw table is not partitioned (README,
-*Retention & GDPR*).
+latest purge cutoff). The raw table is not partitioned ([Retention and
+erasure](guides/retention.md)).
 
 ---
 

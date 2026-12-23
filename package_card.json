@@ -1,0 +1,82 @@
+{
+  "status": {
+    "stage": "early",
+    "note": "0.1.0, git only. ash_enterprise records its business-event ledger with it."
+  },
+  "spectrum": {
+    "rung": "declaration",
+    "note": "Mappings are versioned, content-hashed rules that turn a source record into an event; the ledger underneath is substrate."
+  },
+  "links": {
+    "domain_map": "https://github.com/lukegalea/ash_enterprise/blob/main/docs/DOMAIN-MAP.md",
+    "spectrum": "https://github.com/lukegalea/ash_enterprise/blob/main/docs/manifesto/08-models-observe-declarations-decide.md#the-spectrum"
+  },
+  "works_with": [
+    {
+      "package": "ash_events",
+      "enables": "The ledger is an AshEvents event log, with a lock per region so sequence order is commit order.",
+      "evidence": "lib/ash_discrete_business_events/ledger/transformers/define_ledger.ex"
+    },
+    {
+      "package": "ash_events_projections",
+      "enables": "Projections folded from the ledger, one region at a time.",
+      "evidence": "lib/ash_discrete_business_events/projections/drain.ex"
+    },
+    {
+      "package": "ash_open_lineage",
+      "enables": "OpenLineage run events for each sync, replay and backfill, naming datasets and counts but no values.",
+      "evidence": "lib/ash_discrete_business_events/lineage.ex"
+    },
+    {
+      "package": "ash_mdm",
+      "enables": "Matching and survivorship that compare the same keyed digests of emails and phone numbers as the ledger's events.",
+      "evidence": "lib/ash_discrete_business_events/mappings/digest.ex"
+    }
+  ],
+  "surfaces": [
+    {
+      "name": "`use AshDiscreteBusinessEvents`",
+      "kind": "DSL: sources, streams and mappings",
+      "evidence": "lib/ash_discrete_business_events/extension.ex"
+    },
+    {
+      "name": "`AshDiscreteBusinessEvents.Resources`",
+      "kind": "resource macros: source record, ledger, mapping version",
+      "evidence": "lib/ash_discrete_business_events/resources.ex"
+    },
+    {
+      "name": "`AshDiscreteBusinessEvents.Mappings`, `Mappings.Compiler`, `Mappings.Backfill`",
+      "kind": "publish, activate, apply and backfill a mapping",
+      "evidence": "lib/ash_discrete_business_events/mappings.ex"
+    },
+    {
+      "name": "`Adapters.Adapter`, `Adapters.SalesforceBulk20`",
+      "kind": "source adapter behaviour and the Salesforce one",
+      "evidence": "lib/ash_discrete_business_events/adapters/adapter.ex"
+    },
+    {
+      "name": "`AshDiscreteBusinessEvents.Projections`",
+      "kind": "projectors over the ledger",
+      "evidence": "lib/ash_discrete_business_events/projections.ex"
+    },
+    {
+      "name": "`AshDiscreteBusinessEvents.Retention`",
+      "kind": "purge old raw versions, erase a subject",
+      "evidence": "lib/ash_discrete_business_events/retention.ex"
+    },
+    {
+      "name": "`mix bizev.verify_chains`",
+      "kind": "mix task: check the ledger's hash chains",
+      "evidence": "lib/mix/tasks/bizev.verify_chains.ex"
+    }
+  ],
+  "example": "test/salesforce_bulk20_test.exs",
+  "limits": [
+    "One source adapter ships: Salesforce Bulk API 2.0. Any other source needs an adapter you write.",
+    "No auth client ships. `Adapters.AuthProvider` is a behaviour your app implements.",
+    "The ledger is create-only. You correct an entry by recording a new one that supersedes it.",
+    "It owns no processes and no UI. Syncs, drains and purges are jobs your app schedules.",
+    "It writes no policies. The retention functions run SQL, so no policy guards them: call them from trusted code.",
+    "It needs PostgreSQL 18 and a fork of `ash_events`, which your app must declare with `override: true`."
+  ]
+}

@@ -24,8 +24,8 @@ defmodule AshDiscreteBusinessEvents do
 
   The ledger is **not** temporal (create-only facts — corrections are new
   rows, never rewrites); the raw layer and host projections **are**. See
-  the README for the full design summary and `docs/REVIEW.md` for the
-  review checklist that guards these rulings.
+  the README and `docs/guides/` for the full design and `docs/REVIEW.md`
+  for the review checklist.
 
   ## Usage
 
@@ -73,13 +73,6 @@ defmodule AshDiscreteBusinessEvents do
   concrete modules can't take host policy blocks; macros inherit the
   host's grant union natively. Landing external data is exactly the kind
   of action a tenant must be able to govern.
-
-  ## Status
-
-  BIZEV-2 froze the contracts (DSL surface, ledger row shape,
-  SourceRecord identity tuple); BIZEV-3 delivered SourceRecord; BIZEV-4
-  the ledger; BIZEV-5 (this slice) the mapping engine — rules as
-  versioned, content-hashed data.
   """
 
   use Spark.Dsl,

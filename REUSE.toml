@@ -19,6 +19,7 @@ path = [
   "REUSE.toml",
   "docs/**/*.md",
   "mix.lock",
+  "package_card.json",
   "priv/resource_snapshots/**/*.json",
   "priv/test_repo/migrations/*.exs",
   "usage-rules.md",
