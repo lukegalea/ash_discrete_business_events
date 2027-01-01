@@ -11,9 +11,11 @@ defmodule Mix.Tasks.Bizev.VerifyChains do
       mix bizev.verify_chains --resource MyApp.Ledger --region us
       mix bizev.verify_chains --resource MyApp.Ledger --json
 
-  Exits non-zero if any region's chain reports findings. `--resource` is
-  required; the repo and table come from the resource's own `postgres`
-  declaration. The twin's table is verified by the same run (`verify_all`
+  Exits non-zero if any region's chain reports findings, and for a
+  `--region` the ledger holds no rows for: a misspelled region must not
+  read as a clean chain. `--resource` is required; the repo and table come
+  from the resource's own `postgres` declaration.
+  The twin's table is verified by the same run (`verify_all`
   walks both), because a chain that is clean on the real ledger while the
   simulation ledger drifts is exactly the kind of quiet divergence the
   twin exists to prevent.
@@ -29,22 +31,20 @@ defmodule Mix.Tasks.Bizev.VerifyChains do
     {opts, _argv} =
       OptionParser.parse!(args, strict: [resource: :string, region: :string, json: :boolean])
 
-    resource =
-      case opts[:resource] do
-        nil ->
-          raise OptionParser.ParseError,
-                "missing required option --resource (the ledger module to verify)"
+    resource_name =
+      opts[:resource] ||
+        raise OptionParser.ParseError,
+              "missing required option --resource (the ledger module to verify)"
 
-        mod_string ->
-          String.to_existing_atom(mod_string)
-      end
-
+    # Names resolve after the application is up: before it, its modules
+    # (and the regions they declare) may not be loaded.
     Mix.Task.run("app.start", [])
+    resource = resource!(resource_name)
 
     results =
       case opts[:region] do
         nil -> VerifyChains.verify_all(resource)
-        region -> [VerifyChains.verify(resource, String.to_existing_atom(region))]
+        region -> [verify_region!(resource, region)]
       end
 
     if opts[:json] do
@@ -57,6 +57,26 @@ defmodule Mix.Tasks.Bizev.VerifyChains do
       :ok
     else
       Mix.raise("chain verification found integrity findings")
+    end
+  end
+
+  defp resource!(name) do
+    resource = Module.concat([name])
+
+    case Code.ensure_loaded(resource) do
+      {:module, ^resource} -> resource
+      {:error, reason} -> Mix.raise("could not load #{name} (#{reason})")
+    end
+  end
+
+  # A misspelled region has no rows, and nothing checked is not a clean chain.
+  defp verify_region!(resource, region) do
+    case VerifyChains.verify(resource, region) do
+      %{checked: 0, skipped_unchained_prefix: 0} ->
+        Mix.raise("no rows in region #{inspect(region)}: nothing to verify")
+
+      result ->
+        result
     end
   end
 

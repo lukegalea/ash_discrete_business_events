@@ -25,6 +25,20 @@ listed under **Changed** with what a dependent has to do.
 
 ### Fixed
 
+- **A VM that reads before it writes can read its own rows.** Reading a
+  stored region, source, stream or event kind raised `cannot load ... as
+  type Ash.Type.Atom` until a module naming it was loaded. Every read of a
+  macro-built resource, `Adapters.Sync.landed_versions/2` and chain
+  verification now first load the modules of the resource's application
+  (`Vocabulary`, once per VM). Stored data still never creates an atom.
+- **`mix bizev.verify_chains --resource MyApp.Ledger` works.** The name was
+  turned into an atom that is not the module, before the application
+  started. `--region` refuses a region the ledger holds no rows for, which
+  printed `OK ... 0 checked`: a job that names a region before its first
+  event now fails until there is one.
+- **A rewritten event kind is a finding.** `VerifyChains` raised when a
+  stored event kind or region was not an existing atom; it now reports the
+  row with that value as a string.
 - **A Bulk 2.0 query job that runs out of polls is no longer read as
   done.** After `max_polls` (default 120) `:in_progress` answers the
   adapter returns `{:error, :job_timeout}`; nothing is downloaded and
