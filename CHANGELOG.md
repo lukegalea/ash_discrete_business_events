@@ -18,7 +18,9 @@ listed under **Changed** with what a dependent has to do.
   refers to the record by `id` instead, and the versions of a record share their
   `id`: when a page ends on a record with more than one version, the next page (or
   the previous one, or the rest of a stream) is refused with "Invalid value
-  provided as a keyset". Nothing is skipped or returned twice. Hosts that set the
+  provided as a keyset". If older versions are deleted between two pages, as a
+  retention purge does, the next page can skip a version instead of being refused.
+  Page links handed out before the secret is set stop working. Hosts that set the
   secret, read `:history` without `page:`, or stay on ash 3.42 are not affected.
 
 ### Fixed
