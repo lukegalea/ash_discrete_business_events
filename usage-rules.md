@@ -104,6 +104,11 @@ platform through.
   Policy subqueries and loaded relationships answer at now. Never pass
   it an `as_of`: it is refused (`SourceRecord.HistoryAsOf`); read one
   instant with `at/5`.
+- Paging or streaming `history` on ash 3.43 or later needs
+  `config :ash, :keyset_signing_secret` in the host, in every environment that
+  does it, tests included. Without it, "Invalid value provided as a keyset"
+  refuses the page after one that ends on a record with more than one version.
+  A read with no `page:` needs no secret.
 - Identity attributes must be globally unique across concurrent tests —
   two tests landing the same external id deadlock on the exclusion
   constraint's row locks (the ash:testing deadlock rule).
