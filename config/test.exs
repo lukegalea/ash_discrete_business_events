@@ -29,6 +29,11 @@ config :ash_discrete_business_events, AshDiscreteBusinessEvents.Test.Repo,
 # ash_postgres` writes.
 config :ash, disable_async?: true
 
+# ash 3.43 needs this to page `:history`, which sorts on the start of a
+# period, a field that is not public: see the usage rules. Not a secret: it
+# signs only this suite's own keysets.
+config :ash, keyset_signing_secret: "ash_discrete_business_events test suite keysets"
+
 # StrictTransport's `time_zone:` tests count LAST_N_DAYS in zones other
 # than UTC, which needs a time zone database (the `tz` test dependency).
 config :elixir, :time_zone_database, Tz.TimeZoneDatabase
