@@ -8,6 +8,16 @@ listed under **Changed** with what a dependent has to do.
 
 ### Fixed
 
+- **A ledger row hashes the same whatever session wrote or verifies it.**
+  The chain's digest casts timestamps to text, which follows the session's
+  `DateStyle` (and `TimeZone`, for a `timestamptz` column), so a session
+  with other settings could report an untouched row as `:altered`. The
+  chain function and `VerifyChains` now pin the rendering settings, as
+  `ash_events_chain` does. **Run `mix ash.codegen` and migrate**: the
+  migration replaces the chain function and recreates its trigger. Rows
+  written under Postgres's default `DateStyle` still verify. A row written
+  under another one now reads as `:altered` in every session: run
+  `mix bizev.verify_chains` before and after the upgrade and compare.
 - **A Bulk 2.0 query job that runs out of polls is no longer read as
   done.** After `max_polls` (default 120) `:in_progress` answers the
   adapter returns `{:error, :job_timeout}`; nothing is downloaded and
