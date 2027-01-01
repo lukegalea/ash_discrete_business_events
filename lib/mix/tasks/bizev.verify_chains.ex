@@ -22,6 +22,7 @@ defmodule Mix.Tasks.Bizev.VerifyChains do
   use Mix.Task
 
   alias AshDiscreteBusinessEvents.Ledger.VerifyChains
+  alias AshDiscreteBusinessEvents.Vocabulary
 
   @shortdoc "Verify the ledger's per-region hash chains"
   @impl Mix.Task
@@ -29,22 +30,20 @@ defmodule Mix.Tasks.Bizev.VerifyChains do
     {opts, _argv} =
       OptionParser.parse!(args, strict: [resource: :string, region: :string, json: :boolean])
 
-    resource =
-      case opts[:resource] do
-        nil ->
-          raise OptionParser.ParseError,
-                "missing required option --resource (the ledger module to verify)"
+    resource_name =
+      opts[:resource] ||
+        raise OptionParser.ParseError,
+              "missing required option --resource (the ledger module to verify)"
 
-        mod_string ->
-          String.to_existing_atom(mod_string)
-      end
-
+    # Names resolve after the application is up: before it, its modules
+    # (and the regions they declare) may not be loaded.
     Mix.Task.run("app.start", [])
+    resource = resource!(resource_name)
 
     results =
       case opts[:region] do
         nil -> VerifyChains.verify_all(resource)
-        region -> [VerifyChains.verify(resource, String.to_existing_atom(region))]
+        region -> [VerifyChains.verify(resource, region!(resource, region))]
       end
 
     if opts[:json] do
@@ -58,6 +57,23 @@ defmodule Mix.Tasks.Bizev.VerifyChains do
     else
       Mix.raise("chain verification found integrity findings")
     end
+  end
+
+  defp resource!(name) do
+    resource = Module.concat([name])
+
+    case Code.ensure_loaded(resource) do
+      {:module, ^resource} -> resource
+      {:error, reason} -> Mix.raise("could not load #{name} (#{reason})")
+    end
+  end
+
+  # A misspelled region has no rows, which would read as a clean chain.
+  defp region!(resource, name) do
+    Vocabulary.load(resource)
+    String.to_existing_atom(name)
+  rescue
+    ArgumentError -> Mix.raise("unknown region #{inspect(name)}: nothing in the code names it")
   end
 
   defp report_region(result) do

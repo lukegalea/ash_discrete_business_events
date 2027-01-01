@@ -51,6 +51,7 @@ defmodule AshDiscreteBusinessEvents.Ledger.Transformers.DefineLedger do
     |> add_attributes(sim?)
     |> add_delivery_identity()
     |> add_actions(module, sim?)
+    |> add_vocabulary_preparation()
     |> add_code_interfaces()
     |> remove_stock_create()
     |> set_postgres(opts)
@@ -207,6 +208,15 @@ defmodule AshDiscreteBusinessEvents.Ledger.Transformers.DefineLedger do
     |> add_append(sim?)
     |> add_record(module, sim?)
     |> add_cross_region_read(module)
+  end
+
+  # On every read: the atoms the rows are stored as must exist.
+  defp add_vocabulary_preparation(dsl) do
+    Spark.Dsl.Transformer.add_entity(
+      dsl,
+      [:preparations],
+      prep(AshDiscreteBusinessEvents.Vocabulary)
+    )
   end
 
   defp add_read_actions(dsl) do

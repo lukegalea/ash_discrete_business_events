@@ -63,6 +63,27 @@ defmodule AshDiscreteBusinessEvents.LedgerChainTest do
     assert Enum.any?(us.findings, &(&1.problem == :altered and &1.id == e1.id))
   end
 
+  test "an event kind rewritten to an unknown name is a finding, not a crash", %{
+    subject: subject
+  } do
+    e1 = LedgerEvents.record!(subject_external_id: subject)
+    unknown = "never_declared_#{System.unique_integer([:positive])}"
+
+    repo = AshDiscreteBusinessEvents.Test.Repo
+    repo.query!("ALTER TABLE ledger_events DISABLE TRIGGER bizev_ledger_events_immutable")
+
+    repo.query!("UPDATE ledger_events SET action = $1 WHERE id = $2", [
+      unknown,
+      Ecto.UUID.dump!(e1.id)
+    ])
+
+    repo.query!("ALTER TABLE ledger_events ENABLE TRIGGER bizev_ledger_events_immutable")
+
+    us = VerifyChains.verify(Ledger, :us)
+    assert %{problem: :altered, event_kind: ^unknown} = Enum.find(us.findings, &(&1.id == e1.id))
+    assert_raise ArgumentError, fn -> String.to_existing_atom(unknown) end
+  end
+
   test "removing a row breaks the link (:broken_link)", %{subject: subject} do
     e1 = LedgerEvents.record!(subject_external_id: subject)
 
