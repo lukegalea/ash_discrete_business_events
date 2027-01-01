@@ -16,7 +16,9 @@ listed under **Changed** with what a dependent has to do.
   (`Vocabulary`, once per VM). Stored data still never creates an atom.
 - **`mix bizev.verify_chains --resource MyApp.Ledger` works.** The name was
   turned into an atom that is not the module, before the application
-  started. `--region` refuses a name nothing in the code declares.
+  started. `--region` refuses a region the ledger holds no rows for, which
+  printed `OK ... 0 checked`: a job that names a region before its first
+  event now fails until there is one.
 - **A rewritten event kind is a finding.** `VerifyChains` raised when a
   stored event kind or region was not an existing atom; it now reports the
   row with that value as a string.

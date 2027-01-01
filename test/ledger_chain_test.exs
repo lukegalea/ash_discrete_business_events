@@ -58,6 +58,7 @@ defmodule AshDiscreteBusinessEvents.LedgerChainTest do
     repo.query!("ALTER TABLE ledger_events ENABLE TRIGGER bizev_ledger_events_immutable")
 
     us = VerifyChains.verify(Ledger, :us)
+    assert VerifyChains.verify(Ledger, "us") == us
     refute us.findings == []
 
     assert Enum.any?(us.findings, &(&1.problem == :altered and &1.id == e1.id))

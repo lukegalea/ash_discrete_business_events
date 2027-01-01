@@ -87,7 +87,7 @@ defmodule AshDiscreteBusinessEvents.Ledger.VerifyChains do
     {unchained_prefix, chained} = Enum.split_while(rows, fn row -> is_nil(row_hash(row)) end)
 
     %{
-      region: region,
+      region: if(is_binary(region), do: stored_name(region), else: region),
       checked: length(chained),
       skipped_unchained_prefix: length(unchained_prefix),
       findings: chained |> Enum.map(&examine/1) |> Enum.reject(&is_nil/1)

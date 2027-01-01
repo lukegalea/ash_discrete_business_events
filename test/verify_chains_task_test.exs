@@ -36,9 +36,13 @@ defmodule Mix.Tasks.Bizev.VerifyChainsTest do
     assert [%{"region" => "us", "findings" => []}] = Jason.decode!(output)
   end
 
-  test "refuses a region nothing declares, instead of reporting it clean" do
-    assert_raise Mix.Error, ~r/unknown region "atlantis_region"/, fn ->
-      VerifyChains.run(["--resource", @ledger, "--region", "atlantis_region"])
+  test "refuses a region with no rows, instead of reporting it clean" do
+    # One no code names, a typo that is an atom all the same, and a real region
+    # the ledger holds nothing for.
+    for region <- ~w(atlantis_region use ca) do
+      assert_raise Mix.Error, ~r/no rows in region "#{region}"/, fn ->
+        VerifyChains.run(["--resource", @ledger, "--region", region])
+      end
     end
   end
 
