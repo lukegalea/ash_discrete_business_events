@@ -6,6 +6,11 @@ listed under **Changed** with what a dependent has to do.
 
 ## Unreleased
 
+### Security
+
+- Lock ash 3.43.2 and mint 1.12.2 for this repository's own builds, past their published advisories. The
+  requirements in `mix.exs` are unchanged: a host takes the fixes in its own lock.
+
 ### Fixed
 
 - **A Bulk 2.0 query job that runs out of polls is no longer read as
