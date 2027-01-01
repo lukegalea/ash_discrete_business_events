@@ -10,6 +10,16 @@ listed under **Changed** with what a dependent has to do.
 
 - Lock ash 3.43.2 and mint 1.12.2 for this repository's own builds, past their published advisories. The
   requirements in `mix.exs` are unchanged: a host takes the fixes in its own lock.
+- **A host on ash 3.43 or later that pages or streams `:history` must set
+  `config :ash, :keyset_signing_secret`** (a long random string, a different one per
+  environment, the production one from the environment). `:history` sorts on the
+  start of a version's period, which is not a public field. Since the fix for
+  CVE-2026-147603, ash without a secret keeps such a value out of the keyset and
+  refers to the record by `id` instead, and the versions of a record share their
+  `id`: when a page ends on a record with more than one version, the next page (or
+  the previous one, or the rest of a stream) is refused with "Invalid value
+  provided as a keyset". Nothing is skipped or returned twice. Hosts that set the
+  secret, read `:history` without `page:`, or stay on ash 3.42 are not affected.
 
 ### Fixed
 
