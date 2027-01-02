@@ -278,6 +278,11 @@ defmodule AshDiscreteBusinessEvents.Resources do
       @persist {:bizev_source_record_table, unquote(table)}
       @after_compile {AshDiscreteBusinessEvents.Resources, :__verify_source_record_table__}
 
+      preparations do
+        # Before any read: the atoms its rows are stored as must exist.
+        prepare {AshDiscreteBusinessEvents.Vocabulary, []}
+      end
+
       actions do
         read :read do
           primary? true
@@ -665,6 +670,11 @@ defmodule AshDiscreteBusinessEvents.Resources do
 
       identities do
         identity :unique_name_hash, [:mapping_name, :version_hash]
+      end
+
+      preparations do
+        # Before any read: the atoms its rows are stored as must exist.
+        prepare {AshDiscreteBusinessEvents.Vocabulary, []}
       end
 
       actions do

@@ -6,6 +6,23 @@ listed under **Changed** with what a dependent has to do.
 
 ## Unreleased
 
+### Security
+
+- Lock ash 3.43.2 and mint 1.12.2 for this repository's own builds, past their published advisories. The
+  requirements in `mix.exs` are unchanged: a host takes the fixes in its own lock.
+- **A host on ash 3.43 or later that pages or streams `:history` must set
+  `config :ash, :keyset_signing_secret`** (a long random string, a different one per
+  environment, the production one from the environment). `:history` sorts on the
+  start of a version's period, which is not a public field. Since the fix for
+  CVE-2026-147603, ash without a secret keeps such a value out of the keyset and
+  refers to the record by `id` instead, and the versions of a record share their
+  `id`: when a page ends on a record with more than one version, the next page (or
+  the previous one, or the rest of a stream) is refused with "Invalid value
+  provided as a keyset". If older versions are deleted between two pages, as a
+  retention purge does, the next page can skip a version instead of being refused.
+  Page links handed out before the secret is set stop working. Hosts that set the
+  secret, read `:history` without `page:`, or stay on ash 3.42 are not affected.
+
 ### Fixed
 
 - **A ledger row hashes the same whatever session wrote or verifies it.**
@@ -18,6 +35,20 @@ listed under **Changed** with what a dependent has to do.
   written under Postgres's default `DateStyle` still verify. A row written
   under another one now reads as `:altered` in every session: run
   `mix bizev.verify_chains` before and after the upgrade and compare.
+- **A VM that reads before it writes can read its own rows.** Reading a
+  stored region, source, stream or event kind raised `cannot load ... as
+  type Ash.Type.Atom` until a module naming it was loaded. Every read of a
+  macro-built resource, `Adapters.Sync.landed_versions/2` and chain
+  verification now first load the modules of the resource's application
+  (`Vocabulary`, once per VM). Stored data still never creates an atom.
+- **`mix bizev.verify_chains --resource MyApp.Ledger` works.** The name was
+  turned into an atom that is not the module, before the application
+  started. `--region` refuses a region the ledger holds no rows for, which
+  printed `OK ... 0 checked`: a job that names a region before its first
+  event now fails until there is one.
+- **A rewritten event kind is a finding.** `VerifyChains` raised when a
+  stored event kind or region was not an existing atom; it now reports the
+  row with that value as a string.
 - **A Bulk 2.0 query job that runs out of polls is no longer read as
   done.** After `max_polls` (default 120) `:in_progress` answers the
   adapter returns `{:error, :job_timeout}`; nothing is downloaded and

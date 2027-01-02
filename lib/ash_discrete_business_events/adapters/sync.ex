@@ -123,6 +123,7 @@ defmodule AshDiscreteBusinessEvents.Adapters.Sync do
   alias AshDiscreteBusinessEvents.Adapters.JobTimeout
   alias AshDiscreteBusinessEvents.Dsl.Source
   alias AshDiscreteBusinessEvents.Lineage
+  alias AshDiscreteBusinessEvents.Vocabulary
 
   @default_max_batches 100
 
@@ -486,6 +487,7 @@ defmodule AshDiscreteBusinessEvents.Adapters.Sync do
       when is_binary(sync_run) or is_integer(sync_run) do
     repo = AshPostgres.DataLayer.Info.repo(source_record)
     reference = to_string(sync_run)
+    Vocabulary.load(source_record)
 
     repo.all(
       from(s in source_record,

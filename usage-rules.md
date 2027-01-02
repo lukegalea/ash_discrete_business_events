@@ -104,6 +104,11 @@ platform through.
   Policy subqueries and loaded relationships answer at now. Never pass
   it an `as_of`: it is refused (`SourceRecord.HistoryAsOf`); read one
   instant with `at/5`.
+- Paging or streaming `history` on ash 3.43 or later needs
+  `config :ash, :keyset_signing_secret` in the host, in every environment that
+  does it, tests included. Without it, "Invalid value provided as a keyset"
+  refuses the page after one that ends on a record with more than one version.
+  A read with no `page:` needs no secret.
 - Identity attributes must be globally unique across concurrent tests —
   two tests landing the same external id deadlock on the exclusion
   constraint's row locks (the ash:testing deadlock rule).
@@ -125,7 +130,14 @@ platform through.
 - The immutability trigger is part of the contract: TRUNCATE stays
   allowed (a reset is conspicuous; one altered row is not), and the
   chain is what detects quiet edits — run `mix bizev.verify_chains`
-  after any load/backfill that disabled triggers.
+  after any load/backfill that disabled triggers
+  (`--resource MyApp.Ledger`, optionally `--region us`, `--json`).
+- A stored event kind, region, source or stream is read back as an atom,
+  and stored data never creates one. The macros load the application's
+  modules before a read, so anything your code names is readable from a
+  fresh VM. Keep naming a retired event kind somewhere in the code while
+  its rows exist, or reading them raises. Never answer that error with
+  `String.to_atom/1`.
 - The primary read (`:read`) is machinery-only (AshEvents' replay scans
   through it); consumers use the region-scoped reads.
 - Correct a recorded fact by recording a new event whose

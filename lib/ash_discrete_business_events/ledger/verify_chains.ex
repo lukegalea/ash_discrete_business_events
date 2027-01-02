@@ -26,20 +26,24 @@ defmodule AshDiscreteBusinessEvents.Ledger.VerifyChains do
   a region is reported as `skipped_unchained_prefix`, not as a finding —
   claiming tamper-evidence over rows that never had it would be a lie in
   the opposite direction. `mix bizev.verify_chains` is the CLI.
+
+  A stored region or event kind that no code names is reported as the
+  string it is: an edited value must be a finding, not a crash.
   """
 
   alias AshDiscreteBusinessEvents.Ledger.ChainSQL
+  alias AshDiscreteBusinessEvents.Vocabulary
 
   @type finding :: %{
-          region: atom() | nil,
+          region: atom() | String.t(),
           sequence: integer(),
           id: term(),
-          event_kind: atom(),
+          event_kind: atom() | String.t(),
           problem: :altered | :broken_link | :unchained
         }
 
   @type result :: %{
-          region: atom(),
+          region: atom() | String.t(),
           checked: non_neg_integer(),
           skipped_unchained_prefix: non_neg_integer(),
           findings: [finding()]
@@ -49,8 +53,10 @@ defmodule AshDiscreteBusinessEvents.Ledger.VerifyChains do
   Verifies one region's chain. Returns a summary; `findings: []` is a
   clean chain.
   """
-  @spec verify(module(), atom()) :: result()
-  def verify(resource, region) when is_atom(resource) and is_atom(region) do
+  @spec verify(module(), atom() | String.t()) :: result()
+  def verify(resource, region)
+      when is_atom(resource) and (is_atom(region) or is_binary(region)) do
+    Vocabulary.load(resource)
     repo = AshPostgres.DataLayer.Info.repo(resource)
     table = AshPostgres.DataLayer.Info.table(resource)
     digest = ChainSQL.digest_expression("")
@@ -80,14 +86,14 @@ defmodule AshDiscreteBusinessEvents.Ledger.VerifyChains do
           FROM chained
           ORDER BY sequence
           """,
-          [Atom.to_string(region)]
+          [to_string(region)]
         )
       end)
 
     {unchained_prefix, chained} = Enum.split_while(rows, fn row -> is_nil(row_hash(row)) end)
 
     %{
-      region: region,
+      region: if(is_binary(region), do: stored_name(region), else: region),
       checked: length(chained),
       skipped_unchained_prefix: length(unchained_prefix),
       findings: chained |> Enum.map(&examine/1) |> Enum.reject(&is_nil/1)
@@ -101,13 +107,14 @@ defmodule AshDiscreteBusinessEvents.Ledger.VerifyChains do
   """
   @spec verify_all(module()) :: [result()]
   def verify_all(resource) when is_atom(resource) do
+    Vocabulary.load(resource)
     repo = AshPostgres.DataLayer.Info.repo(resource)
     table = AshPostgres.DataLayer.Info.table(resource)
 
     %{rows: rows} = repo.query!("SELECT DISTINCT region FROM #{table} ORDER BY 1")
 
     Enum.flat_map(rows, fn [region] ->
-      [verify(resource, String.to_existing_atom(region))]
+      [verify(resource, stored_name(region))]
     end)
   end
 
@@ -118,15 +125,21 @@ defmodule AshDiscreteBusinessEvents.Ledger.VerifyChains do
   @spec clean?([result()]) :: boolean()
   def clean?(results), do: Enum.all?(results, &(&1.findings == []))
 
+  defp stored_name(name) do
+    String.to_existing_atom(name)
+  rescue
+    ArgumentError -> name
+  end
+
   defp row_hash(row), do: Enum.at(row, 4)
 
   defp examine([region, sequence, id, action, hash, previous_hash, actual_previous, recomputed]) do
     finding = fn problem ->
       %{
-        region: String.to_existing_atom(region),
+        region: stored_name(region),
         sequence: sequence,
         id: Ecto.UUID.load!(id),
-        event_kind: String.to_existing_atom(action),
+        event_kind: stored_name(action),
         problem: problem
       }
     end
