@@ -107,6 +107,40 @@ defmodule AshDiscreteBusinessEvents.LedgerChainTest do
            )
   end
 
+  describe "a session that renders dates another way" do
+    # The sandbox holds one connection in one transaction, so `SET LOCAL`
+    # is the writer's, or the verifier's, own session setting.
+    @german "SET LOCAL DateStyle TO 'German, DMY'"
+    @default "SET LOCAL DateStyle TO 'ISO, MDY'"
+
+    test "writes rows that verify elsewhere", %{subject: subject} do
+      repo = AshDiscreteBusinessEvents.Test.Repo
+      repo.query!(@german)
+      LedgerEvents.record!(subject_external_id: subject)
+      repo.query!(@default)
+
+      assert VerifyChains.verify(Ledger, :us).findings == []
+    end
+
+    test "verifies rows written elsewhere", %{subject: subject} do
+      LedgerEvents.record!(subject_external_id: subject)
+      AshDiscreteBusinessEvents.Test.Repo.query!(@german)
+
+      assert VerifyChains.verify(Ledger, :us).findings == []
+    end
+  end
+
+  test "every chained table has its chain trigger after the migrations" do
+    # The chain function is dropped with CASCADE, which takes the trigger too.
+    for table <- ["ledger_events", "ledger_simulation_events"] do
+      assert %{rows: [[1]]} =
+               AshDiscreteBusinessEvents.Test.Repo.query!(
+                 "SELECT count(*) FROM pg_trigger WHERE tgname = $1 AND tgenabled = 'O'",
+                 ["bizev_#{table}_chain"]
+               )
+    end
+  end
+
   test "the simulation twin's chain is its own", %{subject: subject} do
     LedgerEvents.simulate!(subject_external_id: subject)
     LedgerEvents.simulate!(subject_external_id: subject)

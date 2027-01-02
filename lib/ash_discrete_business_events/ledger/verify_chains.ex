@@ -61,28 +61,34 @@ defmodule AshDiscreteBusinessEvents.Ledger.VerifyChains do
     table = AshPostgres.DataLayer.Info.table(resource)
     digest = ChainSQL.digest_expression("")
 
-    %{rows: rows} =
-      repo.query!(
-        """
-        WITH chained AS (
-          SELECT
-            region,
-            sequence,
-            id,
-            action,
-            hash,
-            previous_hash,
-            lag(hash) OVER (ORDER BY sequence) AS actual_previous,
-            encode(sha256(convert_to(#{digest}, 'UTF8')), 'hex') AS recomputed
-          FROM #{table}
-          WHERE region = $1
+    # Under the settings the chain function wrote the digests under, not this
+    # session's (see "Rendering" in `ChainSQL`).
+    {:ok, %{rows: rows}} =
+      repo.transaction(fn ->
+        Enum.each(ChainSQL.set_local_rendering(), &repo.query!/1)
+
+        repo.query!(
+          """
+          WITH chained AS (
+            SELECT
+              region,
+              sequence,
+              id,
+              action,
+              hash,
+              previous_hash,
+              lag(hash) OVER (ORDER BY sequence) AS actual_previous,
+              encode(sha256(convert_to(#{digest}, 'UTF8')), 'hex') AS recomputed
+            FROM #{table}
+            WHERE region = $1
+          )
+          SELECT region, sequence, id, action, hash, previous_hash, actual_previous, recomputed
+          FROM chained
+          ORDER BY sequence
+          """,
+          [to_string(region)]
         )
-        SELECT region, sequence, id, action, hash, previous_hash, actual_previous, recomputed
-        FROM chained
-        ORDER BY sequence
-        """,
-        [to_string(region)]
-      )
+      end)
 
     {unchained_prefix, chained} = Enum.split_while(rows, fn row -> is_nil(row_hash(row)) end)
 
