@@ -97,8 +97,14 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # the usage rules check compares with the base branch
       - uses: ./.github/actions/setup-beam
       - run: mix format --check-formatted
+      # A module or task the usage rules name must exist, and a change to what lib/
+      # offers its callers comes with a change to usage-rules.md, or a commit
+      # trailer saying why not. A copy of lukegalea/ci-kit usage-rules-check: fix it there.
+      - run: scripts/check-usage-rules
 
   credo:
     name: mix credo --strict
